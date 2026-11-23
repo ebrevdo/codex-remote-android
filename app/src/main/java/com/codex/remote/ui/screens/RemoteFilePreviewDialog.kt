@@ -16,9 +16,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -74,7 +72,6 @@ internal fun RemoteFilePreviewDialog(
     var attempt by remember(file) { mutableStateOf(0) }
     var showSource by remember(file) { mutableStateOf(file.line != null || !file.isMarkdown) }
     val reader by rememberUpdatedState(readFile)
-    val scrollState = rememberScrollState()
     // Dialog content recomposes separately; keep the text and line metadata in one snapshot.
     val text = content
     val lines = remember(text) { text?.lines().orEmpty() }
@@ -83,7 +80,6 @@ internal fun RemoteFilePreviewDialog(
         content = null
         imageFile = null
         error = null
-        scrollState.scrollTo(0)
         var cachedImage: File? = null
         try {
             if (imageMimeType != null) {
@@ -138,8 +134,13 @@ internal fun RemoteFilePreviewDialog(
                         text == null -> CircularProgressIndicator(Modifier.align(Alignment.Center).size(28.dp))
                         text.isEmpty() -> Text("This file is empty.", Modifier.padding(16.dp))
                         showSource -> SourceFileBody(lines, targetLine)
-                        else -> Box(Modifier.fillMaxSize().verticalScroll(scrollState).padding(16.dp)) {
-                            MarkdownBody(text, Modifier.testTag("remote-file-markdown"), onOpenLink)
+                        // MarkdownBody already scrolls. Give it the dialog viewport directly.
+                        else -> key(file) {
+                            MarkdownBody(
+                                text,
+                                Modifier.fillMaxSize().padding(16.dp).testTag("remote-file-markdown"),
+                                onOpenLink,
+                            )
                         }
                     }
                 }
