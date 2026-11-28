@@ -20,7 +20,7 @@ import androidx.core.widget.NestedScrollView
 import com.codex.remote.ui.theme.MonoText
 
 /** Keep the Compose row finite while the native text layout retains all of its content. */
-internal class ScrollableTextView(
+internal class ScrollableTextView @JvmOverloads constructor(
     context: Context,
     private val prioritizeTouchScroll: Boolean = false,
 ) : NestedScrollView(context) {
