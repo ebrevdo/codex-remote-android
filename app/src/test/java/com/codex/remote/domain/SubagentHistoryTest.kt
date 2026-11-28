@@ -6,6 +6,17 @@ import org.junit.Test
 
 class SubagentHistoryTest {
     @Test
+    fun interactionAddressesUsePickerNamesAndMatchFullPaths() {
+        val listed = listOf(Subagent("worker", name = "Galileo"), Subagent("sibling", name = "Noether", path = "/root/nested/check"))
+        val agents = mergeSubagentList(listed, listOf(Subagent("worker", path = "/root/check")))
+
+        assertEquals("Main", SubagentAddress(path = "/root").label("main", agents))
+        assertEquals("Galileo", SubagentAddress(threadId = "worker", path = "/root/check").label("main", agents))
+        assertEquals("worker", SubagentAddress(path = "/root/check").resolve("main", agents)?.threadId)
+        assertEquals("Noether", SubagentAddress(path = "/root/nested/check").label("main", agents))
+    }
+
+    @Test
     fun currentRuntimeStatusWinsOverCompletionOfAnEarlierTurn() {
         val finished = Subagent("worker", status = "completed")
         for (liveStatus in listOf("active", "running", "inProgress", "systemError")) {

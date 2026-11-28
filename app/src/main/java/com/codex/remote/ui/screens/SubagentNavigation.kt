@@ -20,7 +20,6 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -31,17 +30,12 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.repeatOnLifecycle
 import com.codex.remote.domain.AppUiState
 import com.codex.remote.domain.ConnectionStatus
 import com.codex.remote.domain.Subagent
-import com.codex.remote.domain.SubagentReader
 import com.codex.remote.domain.SubagentTranscript
 import com.codex.remote.domain.mergeSubagentSnapshot
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 
@@ -174,22 +168,11 @@ private fun SubagentTab(label: String, selected: Boolean, onClick: () -> Unit, m
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SubagentPicker(
-    mainId: String,
     navigation: SubagentNavigation,
-    reader: SubagentReader,
     agents: List<Subagent>,
     mainRunning: Boolean,
     onSelect: (String) -> Unit,
 ) {
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(mainId, navigation, lifecycle, reader) {
-        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (true) {
-                navigation.refreshList { reader.list(mainId) }
-                delay(5_000)
-            }
-        }
-    }
     val close = { navigation.showPicker = false }
     val selectedId = navigation.selectedId
     val error = navigation.listError
@@ -203,7 +186,7 @@ internal fun SubagentPicker(
                 Text("Agents", style = MaterialTheme.typography.titleLarge)
                 TextButton(onClick = close) { Text("Close") }
             }
-            SubagentPickerRow("Main agent", if (mainRunning) "Running" else "Idle", selectedId == null) {
+            SubagentPickerRow("Main", if (mainRunning) "Running" else "Idle", selectedId == null) {
                 close()
                 navigation.showMain()
             }

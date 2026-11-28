@@ -27,6 +27,35 @@ class CodexRpcParsingTest {
     }
 
     @Test
+    fun showsBothTheSentPromptAndReturnedMessageInCollaborationHistory() {
+        val item = parse(
+            """{"type":"collabAgentToolCall","id":"send","tool":"sendInput","senderThreadId":"main","receiverThreadIds":["child"],"prompt":"Check the logs.","agentsStates":{"child":{"status":"completed","message":"I found the issue."}}}""",
+        )!!
+
+        assertEquals(listOf("Check the logs.", "I found the issue."), item.subagentMessages.map { it.text })
+        assertEquals(listOf("main", "child"), item.subagentMessages.map { it.sender.threadId })
+        assertEquals(listOf("child", "main"), item.subagentMessages.map { it.recipient?.threadId })
+    }
+
+    @Test
+    fun showsReadableAgentPayloadWithoutExposingEncryptedContent() {
+        val readable = json.parseToJsonElement(
+            """{"type":"agent_message","author":"/root/check","recipient":"/root","content":[{"type":"input_text","text":"Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/check\nPayload:\nI found the issue."}]}""",
+        ).jsonObject
+        val unreadable = json.parseToJsonElement(
+            """{"type":"agent_message","author":"/root/check","recipient":"/root","content":[{"type":"input_text","text":"Header"},{"type":"encrypted_content","encrypted_content":"opaque"}]}""",
+        ).jsonObject
+        val outgoing = json.parseToJsonElement(
+            """{"type":"function_call","name":"send_message","namespace":"collaboration","call_id":"call-1","arguments":"{\"message\":\"opaque\"}","encrypted_function_args":["opaque"]}""",
+        ).jsonObject
+
+        assertEquals("I found the issue.", CodexRpcClient.parseIncomingAgentMessage(readable)?.text)
+        assertNull(CodexRpcClient.parseIncomingAgentMessage(unreadable))
+        assertNull(CodexRpcClient.parseOutgoingAgentMessage(outgoing))
+        assertNull(CodexRpcClient.parseOutgoingAgentMessage(kotlinx.serialization.json.JsonObject(outgoing - "encrypted_function_args")))
+    }
+
+    @Test
     fun parsesAgentMessage() {
         val item = parse(
             """{"type":"agentMessage","id":"agent-1","text":"Done.","phase":"final_answer"}""",

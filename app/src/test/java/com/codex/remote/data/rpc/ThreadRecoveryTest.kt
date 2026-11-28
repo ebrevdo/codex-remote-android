@@ -5,7 +5,13 @@ import com.codex.remote.domain.RemotePlatform
 import com.codex.remote.domain.Subagent
 import java.io.IOException
 import java.util.concurrent.LinkedBlockingQueue
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -17,6 +23,33 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ThreadRecoveryTest {
+    @Test fun attachesPlaintextOnlyToTheMatchingLiveInteraction() = runBlocking {
+        val transport = FakeTransport { _, _ -> result("{}") }
+        CodexRpcClient(transport).use { client ->
+            client.initialize()
+            val events = async(start = CoroutineStart.UNDISPATCHED) {
+                withTimeout(5_000) { client.events.filterIsInstance<AppServerEvent.ItemUpsert>().take(3).toList() }
+            }
+            transport.notify(
+                "rawResponseItem/completed", "main",
+                """{"type":"function_call","namespace":"collaboration","name":"send_message","call_id":"call-1","arguments":"{\"message\":\"Check the logs.\"}","encrypted_function_args":[]}""",
+            )
+            val activity = """{"type":"subAgentActivity","id":"call-1","kind":"interacted","agentThreadId":"child","agentPath":"/root/check"}"""
+            transport.notify("item/completed", "other", activity)
+            transport.notify("item/started", "main", activity)
+            transport.notify("item/completed", "main", activity)
+
+            val updates = events.await()
+            assertTrue(updates[0].item.subagentMessages.isEmpty())
+            for (event in updates.drop(1)) {
+                val message = event.item.subagentMessages.single()
+                assertEquals("Check the logs.", message.text)
+                assertEquals("main", message.sender.threadId)
+                assertEquals("child", message.recipient?.threadId)
+            }
+        }
+    }
+
     @Test fun subagentListingIncludesNestedChildrenAndExcludesUnrelatedThreads() = runBlocking {
         val transport = FakeTransport { method, params ->
             if (method != "thread/list") result("{}") else {
@@ -24,7 +57,7 @@ class ThreadRecoveryTest {
                 assertEquals("true", params.getValue("useStateDbOnly").jsonPrimitive.content)
                 assertEquals("subAgent", params.getValue("sourceKinds").jsonArray.single().jsonPrimitive.content)
                 if (params.containsKey("cursor")) {
-                    result("""{"data":[{"id":"child","parentThreadId":"root","agentNickname":"Scout","status":{"type":"active"},"cwd":"/child"}]}""")
+                    result("""{"data":[{"id":"child","parentThreadId":"root","agentNickname":"Scout","status":{"type":"active"},"cwd":"/child","source":{"subAgent":{"thread_spawn":{"agent_path":"/root/check"}}}}]}""")
                 } else {
                     result("""{"data":[{"id":"nested","parentThreadId":"child"},{"id":"unrelated","parentThreadId":"other"}],"nextCursor":"older"}""")
                 }
@@ -33,7 +66,7 @@ class ThreadRecoveryTest {
         CodexRpcClient(transport).use { client ->
             client.initialize()
             assertEquals(
-                listOf(Subagent("child", "Scout", "active", "/child"), Subagent("nested")),
+                listOf(Subagent("child", "Scout", "active", "/child", "/root/check"), Subagent("nested")),
                 client.listSubagents("root"),
             )
         }
@@ -248,6 +281,9 @@ class ThreadRecoveryTest {
         override val errorReader = "".reader().buffered()
         private val incoming = LinkedBlockingQueue<String>()
         val methods = mutableListOf<String>()
+        fun notify(method: String, threadId: String, item: String) {
+            incoming.put("""{"method":"$method","params":{"threadId":"$threadId","turnId":"turn","item":$item}}""")
+        }
         override fun readMessage(): String? = incoming.take().takeIf { it.isNotEmpty() }
         override fun writeMessage(message: String) {
             val request = Json.parseToJsonElement(message).jsonObject

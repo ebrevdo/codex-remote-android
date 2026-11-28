@@ -5,15 +5,35 @@ data class Subagent(
     val name: String? = null,
     val status: String? = null,
     val cwd: String? = null,
+    val path: String? = null,
 ) {
-    val displayName: String get() = name ?: "Agent ${threadId.takeLast(8)}"
+    val displayName: String get() = name ?: path?.agentPathName() ?: "Agent ${threadId.takeLast(8)}"
+
+    internal val address: SubagentAddress get() = SubagentAddress(threadId, path)
 
     internal fun withDetails(update: Subagent) = copy(
         name = update.name ?: name,
         status = update.status ?: status,
         cwd = update.cwd ?: cwd,
+        path = update.path ?: path,
     )
 }
+
+data class SubagentAddress(val threadId: String? = null, val path: String? = null) {
+    internal fun resolve(mainId: String?, agents: Map<String, Subagent>): Subagent? = when {
+        mainId != null && (threadId == mainId || (threadId == null && path == "/root")) -> Subagent(mainId, "Main")
+        threadId != null -> agents[threadId] ?: Subagent(threadId, path = path)
+        path != null -> agents.values.singleOrNull { it.path == path }
+        else -> null
+    }
+
+    internal fun label(mainId: String?, agents: Map<String, Subagent>): String =
+        resolve(mainId, agents)?.displayName ?: path?.agentPathName() ?: "Agent"
+}
+
+data class SubagentMessage(val sender: SubagentAddress, val recipient: SubagentAddress?, val text: String)
+
+private fun String.agentPathName(): String? = substringAfterLast('/').takeIf(String::isNotBlank)
 
 data class SubagentTranscript(
     val history: RemoteThreadHistoryPage,
@@ -54,6 +74,7 @@ internal fun mergeSubagentList(listed: List<Subagent>, observed: List<Subagent>)
         agents[update.threadId] = if (live == null) update else live.copy(
             name = live.name ?: update.name,
             cwd = update.cwd ?: live.cwd,
+            path = live.path ?: update.path,
             status = when (live.status) {
                 "active", "running", "inProgress", "systemError" -> live.status
                 "idle" -> update.status?.takeIf { it in finishedAgentStatuses || it == "pendingInit" } ?: live.status

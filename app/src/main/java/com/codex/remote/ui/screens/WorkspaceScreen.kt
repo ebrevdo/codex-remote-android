@@ -901,6 +901,26 @@ private fun WorkspaceContent(
     val observedAgents = remember(mainId, state.timeline, subagentReader) {
         if (mainId == null || subagentReader == null) emptyList() else state.timeline.observedSubagents(mainId)
     }
+    val observedAgentIds = remember(observedAgents) { observedAgents.mapTo(mutableSetOf(), Subagent::threadId) }
+    val hasAgentMessages = remember(state.timeline) { state.timeline.any { it.subagentMessages.isNotEmpty() } }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val pickerOpen = agents.showPicker
+    if (agentsAvailable) {
+        LaunchedEffect(mainId, agents, subagentReader, lifecycle, observedAgentIds, hasAgentMessages, pickerOpen) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                if (pickerOpen) {
+                    while (true) {
+                        agents.refreshList { subagentReader.list(mainId) }
+                        delay(5_000)
+                    }
+                } else if (observedAgentIds.any { id -> agents.listedAgents.none { it.threadId == id } } ||
+                    (hasAgentMessages && agents.listedAgents.isEmpty())
+                ) {
+                    agents.refreshList { subagentReader.list(mainId) }
+                }
+            }
+        }
+    }
     val knownAgents = remember(observedAgents, agents.listedAgents) {
         mergeSubagentList(agents.listedAgents, observedAgents)
     }
@@ -917,6 +937,14 @@ private fun WorkspaceContent(
             agents.select(id)
         }
     }
+    val agentTimeline = AgentTimelineContext(
+        mainId = mainId,
+        visibleId = selectedAgent?.threadId ?: mainId,
+        agents = knownAgents,
+        openAgent = if (agentsAvailable) {
+            { id -> if (id == mainId) agents.showMain() else showAgent(id) }
+        } else null,
+    )
     val switchAgentPage: (() -> Unit)? = remember(agents, showingSubagent, lastViewedId, showAgent) {
         when {
             lastViewedId == null -> null
@@ -924,11 +952,9 @@ private fun WorkspaceContent(
             else -> fun() { showAgent(lastViewedId) }
         }
     }
-    if (agentsAvailable && agents.showPicker) {
+    if (agentsAvailable && pickerOpen) {
         SubagentPicker(
-            mainId = mainId,
             navigation = agents,
-            reader = subagentReader,
             agents = knownAgents.values.toList(),
             mainRunning = state.isTurnRunning,
             onSelect = showAgent,
@@ -1059,6 +1085,7 @@ private fun WorkspaceContent(
                         agent = selectedAgent,
                         viewport = agents.viewport(selectedAgent.threadId),
                         reader = subagentReader,
+                        agentTimeline = agentTimeline,
                         modifier = Modifier.fillMaxSize().padding(padding).swipeAgentConversation(true, switchAgentPage),
                         onOpenLink = { link, cwd -> previewLink = PreviewLink(link, cwd) },
                     )
@@ -1066,6 +1093,7 @@ private fun WorkspaceContent(
                 else -> Column(Modifier.fillMaxSize().padding(padding)) {
                     Conversation(
                         state = state,
+                        agentTimeline = agentTimeline,
                         listState = conversationListState,
                         followLatest = followLatest,
                         onFollowLatestChange = { followLatest = it },
@@ -1353,6 +1381,7 @@ private fun HistoryControls(state: AppUiState, onLoad: () -> Unit) {
 @Composable
 private fun Conversation(
     state: AppUiState,
+    agentTimeline: AgentTimelineContext,
     listState: LazyListState,
     followLatest: Boolean,
     onFollowLatestChange: (Boolean) -> Unit,
@@ -1612,7 +1641,7 @@ private fun Conversation(
                     if (presentation.approvalNotices.isNotEmpty()) {
                         ApprovalNotice(presentation.approvalNotices, rowModifier)
                     } else {
-                        TimelineRow(presentation, rowModifier, onOpenLink)
+                        TimelineRow(presentation, rowModifier, agentTimeline, onOpenLink)
                     }
                 }
             }
@@ -1665,6 +1694,7 @@ private fun SubagentConversation(
     agent: Subagent,
     viewport: SubagentViewport,
     reader: SubagentReader,
+    agentTimeline: AgentTimelineContext,
     modifier: Modifier,
     onOpenLink: (String, String) -> Unit,
 ) {
@@ -1695,6 +1725,7 @@ private fun SubagentConversation(
         }
         Conversation(
             state = snapshot,
+            agentTimeline = agentTimeline,
             listState = viewport.list,
             followLatest = viewport.followLatest,
             onFollowLatestChange = { viewport.followLatest = it },
@@ -1743,8 +1774,20 @@ private suspend fun LazyListState.scrollToAbsoluteBottom(lastIndex: Int, animate
 private const val MAX_BOTTOM_SCROLL_STEPS = 1_000
 private const val BOTTOM_LAYOUT_SETTLE_FRAMES = 8
 
+private data class AgentTimelineContext(
+    val mainId: String?,
+    val visibleId: String?,
+    val agents: Map<String, Subagent>,
+    val openAgent: ((String) -> Unit)?,
+)
+
 @Composable
-private fun TimelineRow(presentation: TimelinePresentationItem, modifier: Modifier, onOpenLink: (String) -> Unit) {
+private fun TimelineRow(
+    presentation: TimelinePresentationItem,
+    modifier: Modifier,
+    agentTimeline: AgentTimelineContext,
+    onOpenLink: (String) -> Unit,
+) {
     val item = presentation.item
     when (item.kind) {
         TimelineKind.USER -> Row(modifier, horizontalArrangement = Arrangement.End) {
@@ -1805,10 +1848,14 @@ private fun TimelineRow(presentation: TimelinePresentationItem, modifier: Modifi
             fullCommand = item.title.takeIf { presentation.sourceItemIds.size == 1 },
         )
         TimelineKind.FILE_CHANGE -> FileChangesTool(item, modifier)
-        TimelineKind.TOOL -> ExpandableTool(
-            modifier, Icons.Outlined.Build, item.title.ifBlank { "Tool" }, item.body, item.status,
-            expansionKey = item.id, mono = true, autoCollapseOnComplete = true,
-        )
+        TimelineKind.TOOL -> if (item.subagents.isNotEmpty() || item.subagentMessages.isNotEmpty()) {
+            SubagentInteraction(item, modifier, agentTimeline)
+        } else {
+            ExpandableTool(
+                modifier, Icons.Outlined.Build, item.title.ifBlank { "Tool" }, item.body, item.status,
+                expansionKey = item.id, mono = true, autoCollapseOnComplete = true,
+            )
+        }
         TimelineKind.REVIEW -> ExpandableTool(
             modifier, Icons.Outlined.Code, item.title.ifBlank { "Code review" }, item.body, item.status,
             expansionKey = item.id, autoCollapseOnComplete = true,
@@ -1991,6 +2038,41 @@ private fun String.displayFileChangeKind(): String = when (lowercase()) {
 }
 
 @Composable
+private fun SubagentInteraction(item: TimelineItem, modifier: Modifier, context: AgentTimelineContext) {
+    val messages = item.subagentMessages
+    val addresses = item.subagents.map { it.address }
+    val exchanges = messages.map { message ->
+        val sender = message.sender.label(context.mainId, context.agents)
+        val recipient = message.recipient?.label(context.mainId, context.agents)
+        val heading = if (recipient != null) "$sender → $recipient" else sender
+        heading to message.text
+    }
+    val participants = if (addresses.isEmpty()) exchanges.firstOrNull()?.first.orEmpty()
+    else addresses.joinToString { it.label(context.mainId, context.agents) }
+    val title = if (participants.isEmpty()) item.title else "${item.title} · $participants"
+    val body = when {
+        exchanges.isNotEmpty() -> exchanges.joinToString("\n\n") { (heading, text) -> "$heading\n$text" }
+        item.body.isNotBlank() -> item.body
+        item.title == "Sub-agent interacted" -> "Message text is unavailable from Codex."
+        else -> ""
+    }
+    val openAgent = context.openAgent
+    val links = if (openAgent == null) emptyList() else {
+        (addresses + messages.flatMap { listOfNotNull(it.sender, it.recipient) })
+            .mapNotNull { it.resolve(context.mainId, context.agents) }
+            .distinctBy(Subagent::threadId)
+            .filter { it.threadId != context.visibleId }
+    }
+    ExpandableTool(modifier, Icons.Outlined.SmartToy, title, body, item.status, expansionKey = item.id) {
+        if (openAgent != null) {
+            for (agent in links) {
+                TextButton(onClick = { openAgent(agent.threadId) }) { Text("View ${agent.displayName} conversation") }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ExpandableTool(
     modifier: Modifier,
     icon: ImageVector,
@@ -2002,6 +2084,7 @@ private fun ExpandableTool(
     autoCollapseOnComplete: Boolean = false,
     initiallyExpanded: Boolean = false,
     fullCommand: String? = null,
+    expandedContent: @Composable () -> Unit = {},
 ) {
     var expanded by remember(expansionKey) {
         mutableStateOf(initiallyExpanded || (autoCollapseOnComplete && status.isTimelineItemRunning()))
@@ -2041,6 +2124,7 @@ private fun ExpandableTool(
                         followOutput = status.isTimelineItemRunning(),
                     )
                 }
+                expandedContent()
             }
         }
     }
