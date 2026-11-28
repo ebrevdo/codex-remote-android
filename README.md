@@ -30,6 +30,11 @@ to the top, with a legacy full-history fallback for older Codex hosts.
 New sessions enter their project's list directly from the creation response or
 notification, so a lagging remote history index does not hide them until reconnect.
 
+Tap **Agents** in the conversation header to see Main and its subagents. A
+subagent opens a read-only transcript that refreshes while visible. Swipe right
+to return to Main, then left to revisit the last subagent, or tap the two labels
+in the header. Each transcript keeps its place, and Main keeps its draft.
+
 The model and reasoning pickers are also remote data. They are loaded from
 `model/list`, so the choices follow the Codex version and account configured on
 that SSH host rather than a hard-coded Android catalog.

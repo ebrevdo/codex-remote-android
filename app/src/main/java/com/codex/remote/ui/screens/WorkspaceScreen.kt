@@ -117,9 +117,11 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -149,6 +151,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.PopupProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.TextRange
@@ -156,6 +161,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.codex.remote.canLoadOlderHistory
+import com.codex.remote.requestOlderHistory
 import com.codex.remote.data.security.parseRemoteFileLink
 import com.codex.remote.data.security.readBytesBounded
 import com.codex.remote.data.security.reviewApproval
@@ -177,12 +183,15 @@ import com.codex.remote.domain.RemoteProject
 import com.codex.remote.domain.RemoteDeviceLogin
 import com.codex.remote.domain.RemoteThreadTokenUsage
 import com.codex.remote.domain.RemoteThread
+import com.codex.remote.domain.Subagent
+import com.codex.remote.domain.SubagentReader
 import com.codex.remote.domain.ReviewTargetKind
 import com.codex.remote.domain.TimelineItem
 import com.codex.remote.domain.TimelineKind
 import com.codex.remote.domain.ThreadGoal
 import com.codex.remote.domain.ThreadGoalStatus
 import com.codex.remote.domain.composerToken
+import com.codex.remote.domain.observedSubagents
 import com.codex.remote.domain.findComposerTrigger
 import com.codex.remote.domain.replaceComposerTrigger
 import com.codex.remote.ui.theme.CodexGreen
@@ -201,6 +210,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
@@ -255,9 +265,11 @@ fun WorkspaceScreen(
     onRejectHostKey: () -> Unit,
     onRefreshThreadCatalog: () -> Unit = {},
     prepareRemoteFileUpload: () -> RemoteFileUpload = { error("File uploads are unavailable on this connection.") },
+    subagentReader: SubagentReader? = null,
 ) {
     val composerDraft = remember(state.activeConnection?.id, state.selectedThreadId, state.conversationRevision) { ComposerDraft() }
     val drawerState = androidx.compose.material3.rememberDrawerState(DrawerValue.Closed)
+    val agents = remember(state.activeConnection?.id, state.selectedThreadId, state.conversationRevision) { SubagentNavigation() }
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -279,7 +291,9 @@ fun WorkspaceScreen(
         val wide = maxWidth >= 840.dp
         // The projects list is the phone's navigation surface. The drawer handles
         // Back itself while open; dialogs and menus retain their own dismissal.
-        BackHandler(enabled = !wide && drawerState.isClosed) { openProjects() }
+        BackHandler(enabled = drawerState.isClosed && (agents.selectedId != null || !wide)) {
+            if (agents.selectedId != null) agents.showMain() else openProjects()
+        }
         if (wide) {
             Row(Modifier.fillMaxSize()) {
                 WorkspaceSidebar(
@@ -300,6 +314,8 @@ fun WorkspaceScreen(
                 )
                 HorizontalDivider(Modifier.fillMaxHeight().width(1.dp))
                 WorkspaceContent(
+                    agents = agents,
+                    subagentReader = subagentReader,
                     state = state,
                     composerDraft = composerDraft,
                     showMenu = false,
@@ -341,6 +357,7 @@ fun WorkspaceScreen(
         } else {
             ModalNavigationDrawer(
                 drawerState = drawerState,
+                gesturesEnabled = drawerState.isOpen || agents.selectedId == null,
                 drawerContent = {
                     ModalDrawerSheet(
                         drawerState = drawerState,
@@ -380,6 +397,8 @@ fun WorkspaceScreen(
                 },
             ) {
                 WorkspaceContent(
+                    agents = agents,
+                    subagentReader = subagentReader,
                     state = state,
                     composerDraft = composerDraft,
                     showMenu = true,
@@ -826,6 +845,8 @@ private fun SidebarAction(icon: ImageVector, label: String, onClick: () -> Unit)
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun WorkspaceContent(
+    agents: SubagentNavigation,
+    subagentReader: SubagentReader?,
     state: AppUiState,
     composerDraft: ComposerDraft,
     showMenu: Boolean,
@@ -874,6 +895,72 @@ private fun WorkspaceContent(
     var followLatest by remember(conversationKey) { mutableStateOf(true) }
     var hasPositionedConversation by remember(conversationKey) { mutableStateOf(false) }
     val currentThread = state.threads.firstOrNull { it.id == state.selectedThreadId }
+    val mainId = state.selectedThreadId
+    val connected = state.connectionStatus == ConnectionStatus.CONNECTED
+    val agentsAvailable = connected && mainId != null && subagentReader != null
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val observedAgents = remember(mainId, state.timeline) {
+        if (mainId == null || subagentReader == null) emptyList() else state.timeline.observedSubagents(mainId)
+    }
+    val knownAgents = remember(observedAgents, agents.listedAgents) {
+        val known = agents.listedAgents.associateByTo(linkedMapOf(), Subagent::threadId)
+        for (observed in observedAgents) {
+            val listed = known[observed.threadId]
+            known[observed.threadId] = listed?.withDetails(observed)?.copy(
+                name = listed.name ?: observed.name,
+            ) ?: observed
+        }
+        known
+    }
+    val selectedAgent = agents.selectedId?.let { knownAgents[it] ?: Subagent(it) }
+    val lastViewedAgent = agents.lastViewedId?.let { knownAgents[it] ?: Subagent(it) }
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val showAgent = remember(agents, focusManager, keyboard) {
+        { id: String ->
+            focusManager.clearFocus()
+            keyboard?.hide()
+            agents.select(id)
+        }
+    }
+    val switchAgentPage = remember(agents, selectedAgent?.threadId, lastViewedAgent?.threadId, showAgent) {
+        lastViewedAgent?.threadId?.let { lastId ->
+            { if (selectedAgent == null) showAgent(lastId) else agents.showMain() }
+        }
+    }
+    if (agentsAvailable && agents.showPicker) {
+        LaunchedEffect(mainId, lifecycle, subagentReader) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    agents.isListing = true
+                    try {
+                        agents.listedAgents = subagentReader.list(mainId)
+                        agents.listError = null
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        agents.listError = error.message ?: "Could not load the agent list."
+                    } finally {
+                        agents.isListing = false
+                    }
+                    delay(5_000)
+                }
+            }
+        }
+        SubagentPicker(
+            agents = knownAgents.values.toList(),
+            selectedId = selectedAgent?.threadId,
+            mainRunning = state.isTurnRunning,
+            loading = agents.isListing,
+            error = agents.listError,
+            onMain = {
+                agents.showPicker = false
+                agents.showMain()
+            },
+            onSelect = showAgent,
+            onClose = { agents.showPicker = false },
+        )
+    }
     var previewLink by remember(state.activeConnection?.id, conversationKey, state.connectionStatus) {
         mutableStateOf<PreviewLink?>(null)
     }
@@ -921,16 +1008,24 @@ private fun WorkspaceContent(
                         }
                         Column(Modifier.weight(1f)) {
                             Text(
-                                currentThread?.title
+                                selectedAgent?.displayName ?: currentThread?.title
                                     ?: state.projects.firstOrNull { it.path == state.selectedProjectPath }?.name
                                     ?: state.activeConnection?.name.orEmpty(),
                                 style = MaterialTheme.typography.titleMedium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            ConnectionIndicator(state)
+                            if (selectedAgent != null) {
+                                Text("Read-only transcript", style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                            } else ConnectionIndicator(state)
                         }
-                        if (currentThread != null) {
+                        if (agentsAvailable) {
+                            TextButton(onClick = { agents.showPicker = true }, modifier = Modifier.testTag("open-subagents")) {
+                                Text(if (knownAgents.isEmpty()) "Agents" else "Agents (${knownAgents.size})", maxLines = 1)
+                            }
+                        }
+                        if (currentThread != null && selectedAgent == null) {
                             ThreadHeaderOverflow(
                                 onRename = onRenameCurrentThread,
                                 onCompact = onCompactThread,
@@ -939,6 +1034,11 @@ private fun WorkspaceContent(
                                 onReview = { showReviewDialog = true },
                                 onArchive = onArchiveCurrentThread,
                             )
+                        }
+                    }
+                    if (agentsAvailable && lastViewedAgent != null) {
+                        SubagentPageTabs(lastViewedAgent, selectedAgent != null, agents::showMain) {
+                            showAgent(lastViewedAgent.threadId)
                         }
                     }
                     HorizontalDivider()
@@ -975,6 +1075,15 @@ private fun WorkspaceContent(
                     loading = false,
                     modifier = Modifier.fillMaxSize().padding(padding),
                 )
+                selectedAgent != null && subagentReader != null -> key(selectedAgent.threadId) {
+                    SubagentConversation(
+                        agent = selectedAgent,
+                        viewport = agents.viewport(selectedAgent.threadId),
+                        reader = subagentReader,
+                        modifier = Modifier.fillMaxSize().padding(padding).swipeAgentConversation(true, switchAgentPage),
+                        onOpenLink = { link, cwd -> previewLink = PreviewLink(link, cwd) },
+                    )
+                }
                 else -> Column(Modifier.fillMaxSize().padding(padding)) {
                     Conversation(
                         state = state,
@@ -986,7 +1095,7 @@ private fun WorkspaceContent(
                         onOpenLink = { link ->
                             previewLink = PreviewLink(link, currentThread?.cwd ?: state.selectedProjectPath.orEmpty())
                         },
-                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        modifier = Modifier.fillMaxWidth().weight(1f).swipeAgentConversation(false, switchAgentPage),
                         onLoadOlderHistory = onLoadOlderHistory,
                     )
                     if (canCompose) {
@@ -1273,6 +1382,7 @@ private fun Conversation(
     modifier: Modifier,
     onLoadOlderHistory: () -> Unit,
     onOpenLink: (String) -> Unit,
+    emptyTitle: String? = null,
 ) {
     val conversationKey = state.selectedThreadId ?: "project:${state.selectedProjectPath.orEmpty()}"
     val scrollScope = rememberCoroutineScope()
@@ -1330,6 +1440,7 @@ private fun Conversation(
                 Text(
                     when {
                         state.isBusy -> "Loading recent messages"
+                        emptyTitle != null -> emptyTitle
                         project != null -> project.name
                         loadingCatalog -> "Loading saved tasks…"
                         state.threadCatalogError != null -> "Could not load saved tasks"
@@ -1567,6 +1678,67 @@ private fun Conversation(
                 Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = "Jump to latest message")
             }
         }
+    }
+}
+
+@Composable
+private fun SubagentConversation(
+    agent: Subagent,
+    viewport: SubagentViewport,
+    reader: SubagentReader,
+    modifier: Modifier,
+    onOpenLink: (String, String) -> Unit,
+) {
+    val snapshot by viewport.state.collectAsState()
+    val scope = rememberCoroutineScope()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val directory by rememberUpdatedState(agent.cwd)
+    LaunchedEffect(agent.threadId, lifecycle, reader) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                try {
+                    viewport.publish(reader.read(agent.threadId, viewport.cwd == null && directory == null))
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    viewport.error = error.message ?: "Could not read this agent's conversation."
+                    viewport.state.value = viewport.state.value.copy(isBusy = false)
+                }
+                delay(if (viewport.state.value.isTurnRunning) 2_000 else 5_000)
+            }
+        }
+    }
+    Column(modifier.testTag("subagent-conversation")) {
+        viewport.error?.let { message ->
+            Text(
+                message,
+                Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Conversation(
+            state = snapshot,
+            listState = viewport.list,
+            followLatest = viewport.followLatest,
+            onFollowLatestChange = { viewport.followLatest = it },
+            hasPositionedConversation = viewport.positioned,
+            onConversationPositioned = { viewport.positioned = true },
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            onLoadOlderHistory = {
+                requestOlderHistory(
+                    scope,
+                    viewport.state,
+                    isCurrentConnection = { true },
+                    errorMessage = { it.message ?: "Could not load earlier messages." },
+                    loadPage = reader.readOlder,
+                )
+            },
+            onOpenLink = { link -> onOpenLink(link, viewport.cwd ?: directory.orEmpty()) },
+            emptyTitle = if (viewport.error == null) "No messages yet" else "Transcript unavailable",
+        )
     }
 }
 

@@ -102,6 +102,8 @@ data class RemoteThread(
     val updatedAt: Long,
     val status: String,
     val isPinned: Boolean = false,
+    val parentThreadId: String? = null,
+    val agentName: String? = null,
 )
 
 data class RemoteProject(
@@ -380,6 +382,7 @@ data class TimelineItem(
     val expanded: Boolean = false,
     val fileChanges: List<FileChangeSummary> = emptyList(),
     val isGoal: Boolean = false,
+    val subagents: List<Subagent> = emptyList(),
 )
 
 data class FileChangeSummary(

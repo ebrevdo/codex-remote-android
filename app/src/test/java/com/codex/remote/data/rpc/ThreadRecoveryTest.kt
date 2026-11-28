@@ -2,6 +2,7 @@ package com.codex.remote.data.rpc
 
 import com.codex.remote.data.ssh.AppServerTransport
 import com.codex.remote.domain.RemotePlatform
+import com.codex.remote.domain.Subagent
 import java.io.IOException
 import java.util.concurrent.LinkedBlockingQueue
 import kotlinx.coroutines.runBlocking
@@ -9,12 +10,67 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.Assert.*
 import org.junit.Test
 
 class ThreadRecoveryTest {
+    @Test fun subagentListingIncludesNestedChildrenAndExcludesUnrelatedThreads() = runBlocking {
+        val transport = FakeTransport { method, params ->
+            if (method != "thread/list") result("{}") else {
+                assertEquals("root", params.getValue("ancestorThreadId").jsonPrimitive.content)
+                assertEquals("true", params.getValue("useStateDbOnly").jsonPrimitive.content)
+                assertEquals("subAgent", params.getValue("sourceKinds").jsonArray.single().jsonPrimitive.content)
+                if (params.containsKey("cursor")) {
+                    result("""{"data":[{"id":"child","parentThreadId":"root","agentNickname":"Scout","status":{"type":"active"},"cwd":"/child"}]}""")
+                } else {
+                    result("""{"data":[{"id":"nested","parentThreadId":"child"},{"id":"unrelated","parentThreadId":"other"}],"nextCursor":"older"}""")
+                }
+            }
+        }
+        CodexRpcClient(transport).use { client ->
+            client.initialize()
+            assertEquals(
+                listOf(Subagent("child", "Scout", "active", "/child"), Subagent("nested")),
+                client.listSubagents("root"),
+            )
+        }
+    }
+
+    @Test fun agentTranscriptLoadsFullItemsWithoutResumingAndSupportsLegacyReads() = runBlocking {
+        for (legacy in listOf(false, true)) {
+            val transport = FakeTransport { method, params ->
+                when (method) {
+                    "thread/turns/list" -> {
+                        assertEquals("child", params.getValue("threadId").jsonPrimitive.content)
+                        assertEquals("full", params.getValue("itemsView").jsonPrimitive.content)
+                        assertFalse(params.containsKey("cursor"))
+                        if (legacy) rejection("unknown field itemsView")
+                        else result("""{"data":[{"status":"inProgress","items":[{"id":"msg","type":"agentMessage","text":"Found it"}]}],"nextCursor":"older"}""")
+                    }
+                    "thread/read" -> if (legacy) {
+                        assertEquals("true", params.getValue("includeTurns").jsonPrimitive.content)
+                        result("""{"thread":{"cwd":"/child","turns":[{"status":"inProgress","items":[{"id":"msg","type":"agentMessage","text":"Found it"}]}]}}""")
+                    } else {
+                        assertFalse(params.containsKey("includeTurns"))
+                        result("""{"thread":{"cwd":"/child"}}""")
+                    }
+                    else -> result("{}")
+                }
+            }
+            CodexRpcClient(transport).use { client ->
+                client.initialize()
+                val agent = client.readSubagentTranscript("child", includeDirectory = true)
+                assertEquals("/child", agent.cwd)
+                assertTrue(agent.isRunning)
+                assertEquals("Found it", agent.history.timeline.single().body)
+                assertEquals(if (legacy) null else "older", agent.history.nextCursor)
+                assertEquals(listOf("initialize", "thread/turns/list", "thread/read"), transport.methods)
+            }
+        }
+    }
     @Test fun historyUsesTheDatabaseAndSmallNewestFirstPageThenLargerOlderPages() = runBlocking {
         val requests = mutableListOf<JsonObject>()
         val transport = FakeTransport { method, params ->

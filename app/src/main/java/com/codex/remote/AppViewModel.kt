@@ -26,6 +26,7 @@ import com.codex.remote.domain.RemoteProject
 import com.codex.remote.domain.RemoteModel
 import com.codex.remote.domain.RemotePathEntry
 import com.codex.remote.domain.RemoteThread
+import com.codex.remote.domain.SubagentReader
 import com.codex.remote.domain.ReviewTargetKind
 import com.codex.remote.domain.SavedConnection
 import com.codex.remote.domain.TimelineItem
@@ -1422,6 +1423,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         return content
     }
 
+    val subagentReader = SubagentReader(
+        list = { mainId -> readFromConnection { it.listSubagents(mainId) } },
+        read = { threadId, includeDirectory -> readFromConnection { it.readSubagentTranscript(threadId, includeDirectory) } },
+        readOlder = { threadId, cursor -> readFromConnection { it.loadOlderThreadHistory(threadId, cursor) } },
+    )
+
+    private suspend fun <T> readFromConnection(read: suspend (CodexRpcClient) -> T): T {
+        val client = rpc ?: error("Reconnect to view subagents.")
+        val result = read(client)
+        check(rpc === client) { "Connection changed. Try again." }
+        return result
+    }
+
     fun prepareRemoteFileDownload(path: String): RemoteFileDownload {
         val client = rpc ?: error("Reconnect to download files.")
         return RemoteFileDownload { output, onProgress ->
@@ -1535,7 +1549,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     AppServerEvent.AccountChanged -> refreshRemoteAccount()
                     is AppServerEvent.ThreadsChanged -> {
-                        event.startedThread?.let { threadCatalog?.addStarted(it) }
+                        event.startedThread?.takeIf { it.parentThreadId == null }?.let { threadCatalog?.addStarted(it) }
                         threadCatalog?.refresh(event.threadId, event.removed, event.restored)
                     }
                     AppServerEvent.SkillsChanged -> refreshComposerCatalog(forceReload = true)

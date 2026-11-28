@@ -80,6 +80,7 @@ fun CodexRemoteApp(viewModel: AppViewModel) {
             onTrustHostKey = viewModel::trustPendingHostKey,
             onRejectHostKey = viewModel::rejectPendingHostKey,
             onRefreshThreadCatalog = viewModel::refreshThreadCatalog,
+            subagentReader = viewModel.subagentReader,
         )
     }
 }

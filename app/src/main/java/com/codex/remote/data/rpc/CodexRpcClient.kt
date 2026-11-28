@@ -36,6 +36,9 @@ import com.codex.remote.domain.RemoteThreadTokenUsage
 import com.codex.remote.domain.ReviewTargetKind
 import com.codex.remote.domain.StartedRemoteReview
 import com.codex.remote.domain.StartedRemoteThread
+import com.codex.remote.domain.Subagent
+import com.codex.remote.domain.SubagentTranscript
+import com.codex.remote.domain.descendantsOf
 import com.codex.remote.domain.TimelineItem
 import com.codex.remote.domain.TimelineKind
 import com.codex.remote.domain.ThreadGoal
@@ -158,6 +161,30 @@ class CodexRpcClient(
     suspend fun listThreads(): List<RemoteThread> = listThreads(archived = false)
 
     suspend fun listArchivedThreads(): List<RemoteThread> = listThreads(archived = true)
+
+    suspend fun listSubagents(threadId: String): List<Subagent> {
+        val threads = try {
+            collectAllThreadPages { cursor ->
+                val result = request("thread/list", buildJsonObject {
+                    put("ancestorThreadId", threadId)
+                    put("useStateDbOnly", true)
+                    put("limit", THREAD_PAGE_SIZE)
+                    put("modelProviders", buildJsonArray {})
+                    put("sourceKinds", buildJsonArray { add(JsonPrimitive("subAgent")) })
+                    if (cursor != null) put("cursor", cursor)
+                })
+                ThreadPage(result.array("data").mapNotNull(::parseThread), result.string("nextCursor"))
+            }
+        } catch (error: RpcException) {
+            if (error.code == -32601 || error.code == -32602 ||
+                error.message.orEmpty().contains("ancestorThreadId", ignoreCase = true)
+            ) return emptyList() // Main's collaboration events still identify agents on older hosts.
+            throw error
+        }
+        return threads.descendantsOf(threadId).map {
+            Subagent(it.id, it.agentName, it.status.takeIf(String::isNotBlank), it.cwd.takeIf(String::isNotBlank))
+        }
+    }
 
     private suspend fun listThreads(archived: Boolean): List<RemoteThread> = collectAllThreadPages { cursor ->
         listThreadPage(cursor, archived)
@@ -575,6 +602,40 @@ class CodexRpcClient(
                 returnedCursor = result.string("nextCursor"),
                 consumedCursors = setOf(cursor),
             ),
+        )
+    }
+
+    /** Inspect a child without resuming it or subscribing this client to its approvals. */
+    suspend fun readSubagentTranscript(threadId: String, includeDirectory: Boolean): SubagentTranscript {
+        val result = try {
+            request("thread/turns/list", threadTurnsListParams(threadId, cursor = null))
+        } catch (error: RpcException) {
+            if (!error.isHistoryPaginationUnavailable() &&
+                !error.message.orEmpty().contains("ephemeral threads do not support thread/turns/list")
+            ) throw error
+            val thread = request("thread/read", buildJsonObject {
+                put("threadId", threadId)
+                put("includeTurns", true)
+            }).obj("thread") ?: throw RpcException("The remote host did not return a transcript.")
+            val turns = thread.array("turns")
+            return SubagentTranscript(
+                RemoteThreadHistoryPage(parseTurnsTimeline(turns, descending = false), null),
+                turns.any { it.asObject()?.string("status") == "inProgress" },
+                thread.string("cwd"),
+            )
+        }
+        val cwd = if (includeDirectory) {
+            try {
+                request("thread/read", buildJsonObject { put("threadId", threadId) }).obj("thread")?.string("cwd")
+            } catch (_: RpcException) {
+                null // Some hosts can return history before directory metadata is available.
+            }
+        } else null
+        val turns = result.array("data")
+        return SubagentTranscript(
+            RemoteThreadHistoryPage(parseTurnsTimeline(turns), result.string("nextCursor")?.takeIf(String::isNotBlank)),
+            turns.any { it.asObject()?.string("status") == "inProgress" },
+            cwd,
         )
     }
 
@@ -1000,9 +1061,9 @@ class CodexRpcClient(
             }
         }
 
-        internal fun threadTurnsListParams(threadId: String, cursor: String): JsonObject = buildJsonObject {
+        internal fun threadTurnsListParams(threadId: String, cursor: String?): JsonObject = buildJsonObject {
             put("threadId", threadId)
-            put("cursor", cursor)
+            if (cursor != null) put("cursor", cursor)
             put("limit", THREAD_HISTORY_PAGE_SIZE)
             put("sortDirection", "desc")
             put("itemsView", "full")
@@ -1477,12 +1538,22 @@ class CodexRpcClient(
                         ?: item.string("prompt")
                         ?: item["result"]?.toString().orEmpty(),
                     status = item.string("status").orEmpty(),
+                    subagents = if (type == "collabAgentToolCall") parseCollaborationAgents(item) else emptyList(),
                 )
                 "subAgentActivity" -> TimelineItem(
                     id,
                     TimelineKind.TOOL,
                     title = "Sub-agent ${item.string("kind").orEmpty()}",
                     body = item.string("agentPath").orEmpty(),
+                    subagents = item.string("agentThreadId")?.takeIf(String::isNotBlank)?.let { agentId ->
+                        val status = when (item.string("kind")) {
+                            "started" -> "running"
+                            "interrupted" -> "interrupted"
+                            "completed" -> "completed"
+                            else -> null
+                        }
+                        listOf(Subagent(agentId, item.string("agentPath")?.substringAfterLast('/')?.takeIf(String::isNotBlank), status))
+                    }.orEmpty(),
                 )
                 "webSearch" -> TimelineItem(
                     id,
@@ -1520,21 +1591,35 @@ class CodexRpcClient(
             }
         }
 
+        private fun parseCollaborationAgents(item: JsonObject): List<Subagent> {
+            val states = item.obj("agentsStates")
+            val receivers = item.array("receiverThreadIds").mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+            val sender = item.string("senderThreadId")
+            return (receivers + states?.keys.orEmpty()).distinct().filter { it.isNotBlank() && it != sender }.map { id ->
+                Subagent(id, status = states?.obj(id)?.string("status"))
+            }
+        }
+
         internal fun parseThread(element: JsonElement): RemoteThread? {
-        val item = element.asObject() ?: return null
-        val id = item.string("id") ?: return null
-        return RemoteThread(
-            id = id,
-            title = item.string("name") ?: item.string("preview")?.take(80).orEmpty().ifBlank { "New task" },
-            cwd = item.string("cwd").orEmpty(),
-            updatedAt = item["updatedAt"]?.jsonPrimitive?.longOrNull ?: 0,
-            isPinned = item.boolean("isPinned"),
-            status = when (val status = item["status"]) {
-                is JsonPrimitive -> status.contentOrNull.orEmpty()
-                is JsonObject -> status.string("type") ?: status.keys.firstOrNull().orEmpty()
-                else -> ""
-            },
-        )
+            val item = element.asObject() ?: return null
+            val id = item.string("id") ?: return null
+            val source = item.obj("source")
+            val spawn = (source?.obj("subAgent") ?: source?.obj("subagent"))
+                ?.let { it.obj("thread_spawn") ?: it.obj("threadSpawn") }
+            return RemoteThread(
+                id = id,
+                title = item.string("name") ?: item.string("preview")?.take(80).orEmpty().ifBlank { "New task" },
+                cwd = item.string("cwd").orEmpty(),
+                updatedAt = item["updatedAt"]?.jsonPrimitive?.longOrNull ?: 0,
+                isPinned = item.boolean("isPinned"),
+                parentThreadId = item.string("parentThreadId") ?: spawn?.string("parent_thread_id") ?: spawn?.string("parentThreadId"),
+                agentName = (item.string("agentNickname") ?: spawn?.string("agent_nickname"))?.takeIf(String::isNotBlank),
+                status = when (val status = item["status"]) {
+                    is JsonPrimitive -> status.contentOrNull.orEmpty()
+                    is JsonObject -> status.string("type") ?: status.keys.firstOrNull().orEmpty()
+                    else -> ""
+                },
+            )
         }
     }
 

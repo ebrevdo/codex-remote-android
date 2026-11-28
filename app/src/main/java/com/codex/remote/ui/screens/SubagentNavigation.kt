@@ -1,0 +1,208 @@
+package com.codex.remote.ui.screens
+
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.codex.remote.domain.AppUiState
+import com.codex.remote.domain.ConnectionStatus
+import com.codex.remote.domain.Subagent
+import com.codex.remote.domain.SubagentTranscript
+import com.codex.remote.domain.mergeSubagentSnapshot
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+
+internal class SubagentNavigation {
+    var showPicker by mutableStateOf(false)
+    var selectedId by mutableStateOf<String?>(null)
+        private set
+    var lastViewedId by mutableStateOf<String?>(null)
+        private set
+    var listedAgents by mutableStateOf(emptyList<Subagent>())
+    var listError by mutableStateOf<String?>(null)
+    var isListing by mutableStateOf(false)
+    private val viewports = mutableMapOf<String, SubagentViewport>()
+
+    fun showMain() {
+        selectedId = null
+    }
+
+    fun select(id: String) {
+        showPicker = false
+        lastViewedId = id
+        selectedId = id
+    }
+
+    fun viewport(id: String) = viewports.getOrPut(id) { SubagentViewport(id) }
+}
+
+internal class SubagentViewport(id: String) {
+    val list = LazyListState()
+    var followLatest by mutableStateOf(true)
+    var positioned by mutableStateOf(false)
+    var cwd by mutableStateOf<String?>(null)
+    var error by mutableStateOf<String?>(null)
+    private var loaded = false
+    val state = MutableStateFlow(AppUiState(
+        selectedThreadId = id,
+        connectionStatus = ConnectionStatus.CONNECTED,
+        isBusy = true,
+    ))
+
+    fun publish(snapshot: SubagentTranscript) {
+        cwd = snapshot.cwd?.takeIf(String::isNotBlank) ?: cwd
+        error = null
+        state.update { current ->
+            val newest = snapshot.history
+            val cursor = if (loaded) current.olderHistoryCursor else newest.nextCursor
+            current.copy(
+                timeline = mergeSubagentSnapshot(current.timeline, newest.timeline),
+                isTurnRunning = snapshot.isRunning,
+                isBusy = false,
+                olderHistoryCursor = cursor,
+                hasOlderHistory = cursor != null,
+            )
+        }
+        loaded = true
+    }
+}
+
+internal fun Modifier.swipeAgentConversation(
+    showingSubagent: Boolean,
+    showOtherConversation: (() -> Unit)?,
+): Modifier = if (showOtherConversation == null) this else pointerInput(showingSubagent, showOtherConversation) {
+    val threshold = 56.dp.toPx()
+    var distance = 0f
+    detectHorizontalDragGestures(
+        onDragStart = { distance = 0f },
+        onDragEnd = {
+            if ((showingSubagent && distance >= threshold) || (!showingSubagent && distance <= -threshold)) {
+                showOtherConversation()
+            }
+        },
+    ) { _, delta -> distance += delta }
+}
+
+@Composable
+internal fun SubagentPageTabs(lastViewed: Subagent, showingSubagent: Boolean, onMain: () -> Unit, onAgent: () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        SubagentTab("Main", !showingSubagent, onMain, Modifier.weight(1f))
+        SubagentTab(lastViewed.displayName, showingSubagent, onAgent, Modifier.weight(2f))
+    }
+}
+
+@Composable
+private fun SubagentTab(label: String, selected: Boolean, onClick: () -> Unit, modifier: Modifier) {
+    Row(
+        modifier.heightIn(min = 44.dp).selectable(selected, role = Role.Tab, onClick = onClick).padding(horizontal = 8.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label,
+            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.labelLarge,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun SubagentPicker(
+    agents: List<Subagent>,
+    selectedId: String?,
+    mainRunning: Boolean,
+    loading: Boolean,
+    error: String?,
+    onMain: () -> Unit,
+    onSelect: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    ModalBottomSheet(onDismissRequest = onClose) {
+        Column(Modifier.fillMaxWidth().heightIn(max = 540.dp).testTag("subagent-picker")) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("Agents", style = MaterialTheme.typography.titleLarge)
+                TextButton(onClick = onClose) { Text("Close") }
+            }
+            SubagentPickerRow("Main agent", if (mainRunning) "Running" else "Idle", selectedId == null, onMain)
+            HorizontalDivider()
+            LazyColumn(contentPadding = PaddingValues(vertical = 8.dp)) {
+                items(agents, key = { it.threadId }) { agent ->
+                    SubagentPickerRow(agent.displayName, agent.statusLabel, agent.threadId == selectedId) { onSelect(agent.threadId) }
+                }
+                if (agents.isEmpty()) {
+                    item {
+                        when {
+                            loading -> CircularProgressIndicator(Modifier.padding(16.dp))
+                            error != null -> Text(error, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
+                            else -> Text("No subagents found for this conversation.", Modifier.padding(16.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SubagentPickerRow(name: String, status: String, selected: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 52.dp).selectable(selected, role = Role.RadioButton, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            name,
+            Modifier.weight(1f),
+            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+        )
+        Text(status, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+internal val Subagent.statusLabel: String
+    get() = when (status) {
+        "active", "running", "inProgress" -> "Running"
+        "pendingInit" -> "Starting"
+        "waiting", "idle" -> "Idle"
+        "completed" -> "Done"
+        "errored", "systemError" -> "Failed"
+        "interrupted" -> "Interrupted"
+        "shutdown" -> "Closed"
+        "notLoaded" -> "Inactive"
+        "notFound" -> "Unavailable"
+        else -> "Status unknown"
+    }

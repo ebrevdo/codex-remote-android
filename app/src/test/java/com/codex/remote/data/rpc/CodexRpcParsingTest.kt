@@ -2,6 +2,7 @@ package com.codex.remote.data.rpc
 
 import com.codex.remote.domain.TimelineKind
 import com.codex.remote.domain.ThreadGoalStatus
+import com.codex.remote.domain.observedSubagents
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -12,6 +13,18 @@ import org.junit.Test
 
 class CodexRpcParsingTest {
     private val json = Json { ignoreUnknownKeys = true }
+
+    @Test
+    fun identifiesAgentsFromBothCollaborationItemsAndLifecycleItems() {
+        val timeline = listOf(
+            parse("""{"type":"collabAgentToolCall","id":"spawn","tool":"spawnAgent","senderThreadId":"main","receiverThreadIds":["child","main"],"agentsStates":{"child":{"status":"running"}}}""")!!,
+            parse("""{"type":"subAgentActivity","id":"activity","kind":"completed","agentThreadId":"child","agentPath":"/root/audit"}""")!!,
+        )
+        val agent = timeline.observedSubagents("main").single()
+        assertEquals("child", agent.threadId)
+        assertEquals("audit", agent.displayName)
+        assertEquals("completed", agent.status)
+    }
 
     @Test
     fun parsesAgentMessage() {
