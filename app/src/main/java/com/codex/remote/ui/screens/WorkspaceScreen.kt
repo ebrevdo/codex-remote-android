@@ -1612,7 +1612,7 @@ private fun Conversation(
                     if (presentation.approvalNotices.isNotEmpty()) {
                         ApprovalNotice(presentation.approvalNotices, rowModifier)
                     } else {
-                        TimelineRow(presentation.item, rowModifier, onOpenLink)
+                        TimelineRow(presentation, rowModifier, onOpenLink)
                     }
                 }
             }
@@ -1744,7 +1744,8 @@ private const val MAX_BOTTOM_SCROLL_STEPS = 1_000
 private const val BOTTOM_LAYOUT_SETTLE_FRAMES = 8
 
 @Composable
-private fun TimelineRow(item: TimelineItem, modifier: Modifier, onOpenLink: (String) -> Unit) {
+private fun TimelineRow(presentation: TimelinePresentationItem, modifier: Modifier, onOpenLink: (String) -> Unit) {
+    val item = presentation.item
     when (item.kind) {
         TimelineKind.USER -> Row(modifier, horizontalArrangement = Arrangement.End) {
             Surface(
@@ -1801,6 +1802,7 @@ private fun TimelineRow(item: TimelineItem, modifier: Modifier, onOpenLink: (Str
         TimelineKind.COMMAND -> ExpandableTool(
             modifier, Icons.Outlined.Terminal, item.title.ifBlank { "Command" }, item.body, item.status,
             expansionKey = item.id, mono = true, autoCollapseOnComplete = true,
+            fullCommand = item.title.takeIf { presentation.sourceItemIds.size == 1 },
         )
         TimelineKind.FILE_CHANGE -> FileChangesTool(item, modifier)
         TimelineKind.TOOL -> ExpandableTool(
@@ -1999,6 +2001,7 @@ private fun ExpandableTool(
     mono: Boolean = false,
     autoCollapseOnComplete: Boolean = false,
     initiallyExpanded: Boolean = false,
+    fullCommand: String? = null,
 ) {
     var expanded by remember(expansionKey) {
         mutableStateOf(initiallyExpanded || (autoCollapseOnComplete && status.isTimelineItemRunning()))
@@ -2027,17 +2030,25 @@ private fun ExpandableTool(
                     modifier = Modifier.size(18.dp),
                 )
             }
-            if (expanded && body.isNotBlank()) {
-                HorizontalDivider()
-                ScrollableTextBody(
-                    body,
-                    modifier = Modifier.padding(12.dp).testTag("timeline-tool-body-$expansionKey"),
-                    mono = mono,
-                    followOutput = status.isTimelineItemRunning(),
-                )
+            if (expanded) {
+                val content = remember(fullCommand, body) { commandOutputText(fullCommand, body) }
+                if (content.isNotBlank()) {
+                    HorizontalDivider()
+                    ScrollableTextBody(
+                        content,
+                        modifier = Modifier.padding(12.dp).testTag("timeline-tool-body-$expansionKey"),
+                        mono = mono,
+                        followOutput = status.isTimelineItemRunning(),
+                    )
+                }
             }
         }
     }
+}
+
+internal fun commandOutputText(fullCommand: String?, output: String): String {
+    if (fullCommand.isNullOrBlank()) return output
+    return if (output.isEmpty()) "$ $fullCommand" else "$ $fullCommand\n\n$output"
 }
 
 internal fun String.isTimelineItemRunning(): Boolean =

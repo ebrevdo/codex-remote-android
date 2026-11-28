@@ -80,6 +80,15 @@ val block = "${'$'}stillRaw${'$'}"
     }
 
     @Test
+    fun expandedCommandIncludesTheEntireCommandEvenWithoutOutput() {
+        val command = "printf '%s\\n' " + "argument ".repeat(20) + "\ntrue"
+        assertEquals("$ $command", commandOutputText(command, ""))
+        assertEquals("$ $command\n\nOutput", commandOutputText(command, "Output"))
+        val grouped = "1. pwd\n/repo\n\n2. git status\nclean"
+        assertEquals(grouped, commandOutputText(null, grouped))
+    }
+
+    @Test
     fun adjacentCommandsArePresentedAsOneStableExpandableStep() {
         val timeline = listOf(
             TimelineItem("reasoning", TimelineKind.REASONING, body = "thinking"),
