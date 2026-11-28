@@ -1424,12 +1424,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     val subagentReader = SubagentReader(
-        list = { mainId -> readFromConnection { it.listSubagents(mainId) } },
-        read = { threadId, includeDirectory -> readFromConnection { it.readSubagentTranscript(threadId, includeDirectory) } },
-        readOlder = { threadId, cursor -> readFromConnection { it.loadOlderThreadHistory(threadId, cursor) } },
+        list = { mainId -> readSubagentData { it.listSubagents(mainId) } },
+        read = { threadId, includeDirectory ->
+            readSubagentData { it.readSubagentTranscript(threadId, includeDirectory) }
+        },
+        readOlder = { threadId, cursor -> readSubagentData { it.loadOlderThreadHistory(threadId, cursor) } },
     )
 
-    private suspend fun <T> readFromConnection(read: suspend (CodexRpcClient) -> T): T {
+    private suspend fun <T> readSubagentData(read: suspend (CodexRpcClient) -> T): T {
         val client = rpc ?: error("Reconnect to view subagents.")
         val result = read(client)
         check(rpc === client) { "Connection changed. Try again." }

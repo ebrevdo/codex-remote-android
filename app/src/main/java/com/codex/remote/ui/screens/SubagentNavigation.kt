@@ -20,6 +20,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -30,36 +31,59 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.codex.remote.domain.AppUiState
 import com.codex.remote.domain.ConnectionStatus
 import com.codex.remote.domain.Subagent
+import com.codex.remote.domain.SubagentReader
 import com.codex.remote.domain.SubagentTranscript
 import com.codex.remote.domain.mergeSubagentSnapshot
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 
 internal class SubagentNavigation {
     var showPicker by mutableStateOf(false)
-    var selectedId by mutableStateOf<String?>(null)
-        private set
     var lastViewedId by mutableStateOf<String?>(null)
         private set
+    private var showingSubagent by mutableStateOf(false)
+    val selectedId: String? get() = if (showingSubagent) lastViewedId else null
     var listedAgents by mutableStateOf(emptyList<Subagent>())
+        private set
     var listError by mutableStateOf<String?>(null)
+        private set
     var isListing by mutableStateOf(false)
+        private set
     private val viewports = mutableMapOf<String, SubagentViewport>()
 
     fun showMain() {
-        selectedId = null
+        showingSubagent = false
     }
 
     fun select(id: String) {
         showPicker = false
         lastViewedId = id
-        selectedId = id
+        showingSubagent = true
     }
 
     fun viewport(id: String) = viewports.getOrPut(id) { SubagentViewport(id) }
+
+    suspend fun refreshList(load: suspend () -> List<Subagent>) {
+        isListing = true
+        try {
+            listedAgents = load()
+            listError = null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            listError = error.message ?: "Could not load the agent list."
+        } finally {
+            isListing = false
+        }
+    }
 }
 
 internal class SubagentViewport(id: String) {
@@ -67,7 +91,9 @@ internal class SubagentViewport(id: String) {
     var followLatest by mutableStateOf(true)
     var positioned by mutableStateOf(false)
     var cwd by mutableStateOf<String?>(null)
+        private set
     var error by mutableStateOf<String?>(null)
+        private set
     private var loaded = false
     val state = MutableStateFlow(AppUiState(
         selectedThreadId = id,
@@ -75,7 +101,18 @@ internal class SubagentViewport(id: String) {
         isBusy = true,
     ))
 
-    fun publish(snapshot: SubagentTranscript) {
+    suspend fun refresh(load: suspend () -> SubagentTranscript) {
+        try {
+            publish(load())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            error = failure.message ?: "Could not read this agent's conversation."
+            state.update { it.copy(isBusy = false) }
+        }
+    }
+
+    private fun publish(snapshot: SubagentTranscript) {
         cwd = snapshot.cwd?.takeIf(String::isNotBlank) ?: cwd
         error = null
         state.update { current ->
@@ -137,16 +174,26 @@ private fun SubagentTab(label: String, selected: Boolean, onClick: () -> Unit, m
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SubagentPicker(
+    mainId: String,
+    navigation: SubagentNavigation,
+    reader: SubagentReader,
     agents: List<Subagent>,
-    selectedId: String?,
     mainRunning: Boolean,
-    loading: Boolean,
-    error: String?,
-    onMain: () -> Unit,
     onSelect: (String) -> Unit,
-    onClose: () -> Unit,
 ) {
-    ModalBottomSheet(onDismissRequest = onClose) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(mainId, navigation, lifecycle, reader) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                navigation.refreshList { reader.list(mainId) }
+                delay(5_000)
+            }
+        }
+    }
+    val close = { navigation.showPicker = false }
+    val selectedId = navigation.selectedId
+    val error = navigation.listError
+    ModalBottomSheet(onDismissRequest = close) {
         Column(Modifier.fillMaxWidth().heightIn(max = 540.dp).testTag("subagent-picker")) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp),
@@ -154,9 +201,12 @@ internal fun SubagentPicker(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text("Agents", style = MaterialTheme.typography.titleLarge)
-                TextButton(onClick = onClose) { Text("Close") }
+                TextButton(onClick = close) { Text("Close") }
             }
-            SubagentPickerRow("Main agent", if (mainRunning) "Running" else "Idle", selectedId == null, onMain)
+            SubagentPickerRow("Main agent", if (mainRunning) "Running" else "Idle", selectedId == null) {
+                close()
+                navigation.showMain()
+            }
             HorizontalDivider()
             LazyColumn(contentPadding = PaddingValues(vertical = 8.dp)) {
                 items(agents, key = { it.threadId }) { agent ->
@@ -165,7 +215,7 @@ internal fun SubagentPicker(
                 if (agents.isEmpty()) {
                     item {
                         when {
-                            loading -> CircularProgressIndicator(Modifier.padding(16.dp))
+                            navigation.isListing -> CircularProgressIndicator(Modifier.padding(16.dp))
                             error != null -> Text(error, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
                             else -> Text("No subagents found for this conversation.", Modifier.padding(16.dp))
                         }

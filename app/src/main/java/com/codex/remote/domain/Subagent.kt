@@ -39,6 +39,18 @@ internal fun List<TimelineItem>.observedSubagents(mainId: String): List<Subagent
     return agents.values.toList()
 }
 
+/** Listed names take precedence. Conversation events can supply newer status. */
+internal fun mergeSubagentList(listed: List<Subagent>, observed: List<Subagent>): Map<String, Subagent> {
+    val agents = listed.associateByTo(linkedMapOf(), Subagent::threadId)
+    for (update in observed) {
+        val previous = agents[update.threadId]
+        agents[update.threadId] = if (previous == null) update else previous.withDetails(
+            update.copy(name = previous.name ?: update.name),
+        )
+    }
+    return agents
+}
+
 /** Keep only verified descendants if a remote server ignores the ancestry filter. */
 internal fun List<RemoteThread>.descendantsOf(rootId: String): List<RemoteThread> {
     val children = groupBy(RemoteThread::parentThreadId)

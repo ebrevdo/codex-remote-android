@@ -191,6 +191,7 @@ import com.codex.remote.domain.TimelineKind
 import com.codex.remote.domain.ThreadGoal
 import com.codex.remote.domain.ThreadGoalStatus
 import com.codex.remote.domain.composerToken
+import com.codex.remote.domain.mergeSubagentList
 import com.codex.remote.domain.observedSubagents
 import com.codex.remote.domain.findComposerTrigger
 import com.codex.remote.domain.replaceComposerTrigger
@@ -896,24 +897,17 @@ private fun WorkspaceContent(
     var hasPositionedConversation by remember(conversationKey) { mutableStateOf(false) }
     val currentThread = state.threads.firstOrNull { it.id == state.selectedThreadId }
     val mainId = state.selectedThreadId
-    val connected = state.connectionStatus == ConnectionStatus.CONNECTED
-    val agentsAvailable = connected && mainId != null && subagentReader != null
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val observedAgents = remember(mainId, state.timeline) {
+    val agentsAvailable = state.connectionStatus == ConnectionStatus.CONNECTED && mainId != null && subagentReader != null
+    val observedAgents = remember(mainId, state.timeline, subagentReader) {
         if (mainId == null || subagentReader == null) emptyList() else state.timeline.observedSubagents(mainId)
     }
     val knownAgents = remember(observedAgents, agents.listedAgents) {
-        val known = agents.listedAgents.associateByTo(linkedMapOf(), Subagent::threadId)
-        for (observed in observedAgents) {
-            val listed = known[observed.threadId]
-            known[observed.threadId] = listed?.withDetails(observed)?.copy(
-                name = listed.name ?: observed.name,
-            ) ?: observed
-        }
-        known
+        mergeSubagentList(agents.listedAgents, observedAgents)
     }
     val selectedAgent = agents.selectedId?.let { knownAgents[it] ?: Subagent(it) }
     val lastViewedAgent = agents.lastViewedId?.let { knownAgents[it] ?: Subagent(it) }
+    val showingSubagent = selectedAgent != null
+    val lastViewedId = lastViewedAgent?.threadId
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val showAgent = remember(agents, focusManager, keyboard) {
@@ -923,42 +917,21 @@ private fun WorkspaceContent(
             agents.select(id)
         }
     }
-    val switchAgentPage = remember(agents, selectedAgent?.threadId, lastViewedAgent?.threadId, showAgent) {
-        lastViewedAgent?.threadId?.let { lastId ->
-            { if (selectedAgent == null) showAgent(lastId) else agents.showMain() }
+    val switchAgentPage: (() -> Unit)? = remember(agents, showingSubagent, lastViewedId, showAgent) {
+        when {
+            lastViewedId == null -> null
+            showingSubagent -> agents::showMain
+            else -> fun() { showAgent(lastViewedId) }
         }
     }
     if (agentsAvailable && agents.showPicker) {
-        LaunchedEffect(mainId, lifecycle, subagentReader) {
-            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                while (true) {
-                    agents.isListing = true
-                    try {
-                        agents.listedAgents = subagentReader.list(mainId)
-                        agents.listError = null
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (error: Exception) {
-                        agents.listError = error.message ?: "Could not load the agent list."
-                    } finally {
-                        agents.isListing = false
-                    }
-                    delay(5_000)
-                }
-            }
-        }
         SubagentPicker(
+            mainId = mainId,
+            navigation = agents,
+            reader = subagentReader,
             agents = knownAgents.values.toList(),
-            selectedId = selectedAgent?.threadId,
             mainRunning = state.isTurnRunning,
-            loading = agents.isListing,
-            error = agents.listError,
-            onMain = {
-                agents.showPicker = false
-                agents.showMain()
-            },
             onSelect = showAgent,
-            onClose = { agents.showPicker = false },
         )
     }
     var previewLink by remember(state.activeConnection?.id, conversationKey, state.connectionStatus) {
@@ -1015,17 +988,23 @@ private fun WorkspaceContent(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            if (selectedAgent != null) {
-                                Text("Read-only transcript", style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                            } else ConnectionIndicator(state)
+                            if (showingSubagent) {
+                                Text(
+                                    "Read-only transcript",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            } else {
+                                ConnectionIndicator(state)
+                            }
                         }
                         if (agentsAvailable) {
                             TextButton(onClick = { agents.showPicker = true }, modifier = Modifier.testTag("open-subagents")) {
                                 Text(if (knownAgents.isEmpty()) "Agents" else "Agents (${knownAgents.size})", maxLines = 1)
                             }
                         }
-                        if (currentThread != null && selectedAgent == null) {
+                        if (currentThread != null && !showingSubagent) {
                             ThreadHeaderOverflow(
                                 onRename = onRenameCurrentThread,
                                 onCompact = onCompactThread,
@@ -1037,7 +1016,7 @@ private fun WorkspaceContent(
                         }
                     }
                     if (agentsAvailable && lastViewedAgent != null) {
-                        SubagentPageTabs(lastViewedAgent, selectedAgent != null, agents::showMain) {
+                        SubagentPageTabs(lastViewedAgent, showingSubagent, agents::showMain) {
                             showAgent(lastViewedAgent.threadId)
                         }
                     }
@@ -1696,13 +1675,8 @@ private fun SubagentConversation(
     LaunchedEffect(agent.threadId, lifecycle, reader) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
-                try {
-                    viewport.publish(reader.read(agent.threadId, viewport.cwd == null && directory == null))
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    viewport.error = error.message ?: "Could not read this agent's conversation."
-                    viewport.state.value = viewport.state.value.copy(isBusy = false)
+                viewport.refresh {
+                    reader.read(agent.threadId, viewport.cwd == null && directory == null)
                 }
                 delay(if (viewport.state.value.isTurnRunning) 2_000 else 5_000)
             }

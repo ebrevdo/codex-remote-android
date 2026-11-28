@@ -162,11 +162,11 @@ class CodexRpcClient(
 
     suspend fun listArchivedThreads(): List<RemoteThread> = listThreads(archived = true)
 
-    suspend fun listSubagents(threadId: String): List<Subagent> {
+    suspend fun listSubagents(mainId: String): List<Subagent> {
         val threads = try {
             collectAllThreadPages { cursor ->
                 val result = request("thread/list", buildJsonObject {
-                    put("ancestorThreadId", threadId)
+                    put("ancestorThreadId", mainId)
                     put("useStateDbOnly", true)
                     put("limit", THREAD_PAGE_SIZE)
                     put("modelProviders", buildJsonArray {})
@@ -181,8 +181,13 @@ class CodexRpcClient(
             ) return emptyList() // Main's collaboration events still identify agents on older hosts.
             throw error
         }
-        return threads.descendantsOf(threadId).map {
-            Subagent(it.id, it.agentName, it.status.takeIf(String::isNotBlank), it.cwd.takeIf(String::isNotBlank))
+        return threads.descendantsOf(mainId).map { thread ->
+            Subagent(
+                threadId = thread.id,
+                name = thread.agentName,
+                status = thread.status.takeIf(String::isNotBlank),
+                cwd = thread.cwd.takeIf(String::isNotBlank),
+            )
         }
     }
 
@@ -617,11 +622,10 @@ class CodexRpcClient(
                 put("threadId", threadId)
                 put("includeTurns", true)
             }).obj("thread") ?: throw RpcException("The remote host did not return a transcript.")
-            val turns = thread.array("turns")
-            return SubagentTranscript(
-                RemoteThreadHistoryPage(parseTurnsTimeline(turns, descending = false), null),
-                turns.any { it.asObject()?.string("status") == "inProgress" },
-                thread.string("cwd"),
+            return parseSubagentTranscript(
+                turns = thread.array("turns"),
+                cwd = thread.string("cwd"),
+                descending = false,
             )
         }
         val cwd = if (includeDirectory) {
@@ -631,11 +635,10 @@ class CodexRpcClient(
                 null // Some hosts can return history before directory metadata is available.
             }
         } else null
-        val turns = result.array("data")
-        return SubagentTranscript(
-            RemoteThreadHistoryPage(parseTurnsTimeline(turns), result.string("nextCursor")?.takeIf(String::isNotBlank)),
-            turns.any { it.asObject()?.string("status") == "inProgress" },
-            cwd,
+        return parseSubagentTranscript(
+            turns = result.array("data"),
+            cwd = cwd,
+            nextCursor = result.string("nextCursor")?.takeIf(String::isNotBlank),
         )
     }
 
@@ -1075,6 +1078,17 @@ class CodexRpcClient(
         ): List<TimelineItem> = (if (descending) turns.asReversed() else turns)
             .flatMap { it.asObject()?.array("items").orEmpty() }
             .mapNotNull(::parseTimelineItem)
+
+        private fun parseSubagentTranscript(
+            turns: List<JsonElement>,
+            cwd: String?,
+            nextCursor: String? = null,
+            descending: Boolean = true,
+        ) = SubagentTranscript(
+            history = RemoteThreadHistoryPage(parseTurnsTimeline(turns, descending), nextCursor),
+            isRunning = turns.any { it.asObject()?.string("status") == "inProgress" },
+            cwd = cwd,
+        )
 
         internal fun checkedNextHistoryCursor(
             returnedCursor: String?,
@@ -1540,21 +1554,21 @@ class CodexRpcClient(
                     status = item.string("status").orEmpty(),
                     subagents = if (type == "collabAgentToolCall") parseCollaborationAgents(item) else emptyList(),
                 )
-                "subAgentActivity" -> TimelineItem(
-                    id,
-                    TimelineKind.TOOL,
-                    title = "Sub-agent ${item.string("kind").orEmpty()}",
-                    body = item.string("agentPath").orEmpty(),
-                    subagents = item.string("agentThreadId")?.takeIf(String::isNotBlank)?.let { agentId ->
-                        val status = when (item.string("kind")) {
-                            "started" -> "running"
-                            "interrupted" -> "interrupted"
-                            "completed" -> "completed"
-                            else -> null
-                        }
-                        listOf(Subagent(agentId, item.string("agentPath")?.substringAfterLast('/')?.takeIf(String::isNotBlank), status))
-                    }.orEmpty(),
-                )
+                "subAgentActivity" -> {
+                    val activity = item.string("kind").orEmpty()
+                    val path = item.string("agentPath").orEmpty()
+                    val agentId = item.string("agentThreadId").orEmpty()
+                    val status = when (activity) {
+                        "started" -> "running"
+                        "interrupted" -> "interrupted"
+                        "completed" -> "completed"
+                        else -> null
+                    }
+                    val agents = if (agentId.isBlank()) emptyList() else listOf(
+                        Subagent(agentId, path.substringAfterLast('/').takeIf(String::isNotBlank), status),
+                    )
+                    TimelineItem(id, TimelineKind.TOOL, title = "Sub-agent $activity", body = path, subagents = agents)
+                }
                 "webSearch" -> TimelineItem(
                     id,
                     TimelineKind.TOOL,
