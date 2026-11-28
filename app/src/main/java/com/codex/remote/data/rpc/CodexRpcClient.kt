@@ -140,7 +140,9 @@ class CodexRpcClient(
     val failure = _failure.asStateFlow()
     private val approvals = ConcurrentHashMap<String, ApprovalRequest>()
     private val approvalChanges = linkedMapOf<Triple<String?, String?, String>, String>()
-    private val pendingAgentMessages = linkedMapOf<Triple<String, String, String>, String>()
+    private data class SubagentCall(val threadId: String, val turnId: String, val callId: String)
+
+    private val pendingAgentMessages = linkedMapOf<SubagentCall, String>()
     private var nextAgentMessageId = 0L
     private var useThreadStateDb = true
     private val threadCollectionsNeedingScan = mutableSetOf<Boolean>()
@@ -842,29 +844,7 @@ class CodexRpcClient(
     private suspend fun handleNotification(method: String, params: JsonObject) {
         when (method) {
             "rawResponseItem/completed" -> handleRawAgentMessage(params)
-            "item/started", "item/completed" -> params.obj("item")?.let { wireItem ->
-                val item = parseTimelineItem(wireItem) ?: return@let
-                val threadId = params.string("threadId")
-                val turnId = params.string("turnId")
-                if (item.kind == TimelineKind.FILE_CHANGE) {
-                    val key = Triple(threadId, turnId, item.id)
-                    approvalChanges.remove(key)
-                    val changes = (wireItem["changes"] as? JsonArray)?.toString()
-                    if (changes != null && changes.length <= MAX_APPROVAL_CHARS) approvalChanges[key] = changes
-                    while (approvalChanges.size > 32) approvalChanges.remove(approvalChanges.keys.first())
-                }
-                val status = item.status.ifBlank {
-                    if (method == "item/started") "inProgress" else "completed"
-                }
-                val messages = if (wireItem.string("type") == "subAgentActivity" && threadId != null && turnId != null) {
-                    val key = Triple(threadId, turnId, item.id)
-                    val text = if (method == "item/completed") pendingAgentMessages.remove(key) else pendingAgentMessages[key]
-                    val agent = item.subagents.singleOrNull()
-                    if (text != null && agent != null) listOf(SubagentMessage(SubagentAddress(threadId), agent.address, text))
-                    else item.subagentMessages
-                } else item.subagentMessages
-                _events.emit(AppServerEvent.ItemUpsert(threadId, item.copy(status = status, subagentMessages = messages)))
-            }
+            "item/started", "item/completed" -> handleTimelineItem(params, completed = method == "item/completed")
             "item/agentMessage/delta" -> _events.emit(
                 AppServerEvent.AgentDelta(
                     params.string("threadId"),
@@ -990,6 +970,32 @@ class CodexRpcClient(
         }
     }
 
+    private suspend fun handleTimelineItem(params: JsonObject, completed: Boolean) {
+        val wireItem = params.obj("item") ?: return
+        val item = parseTimelineItem(wireItem) ?: return
+        val threadId = params.string("threadId")
+        val turnId = params.string("turnId")
+        if (item.kind == TimelineKind.FILE_CHANGE) {
+            val key = Triple(threadId, turnId, item.id)
+            approvalChanges.remove(key)
+            val changes = (wireItem["changes"] as? JsonArray)?.toString()
+            if (changes != null && changes.length <= MAX_APPROVAL_CHARS) approvalChanges[key] = changes
+            while (approvalChanges.size > 32) approvalChanges.remove(approvalChanges.keys.first())
+        }
+
+        val status = item.status.ifBlank { if (completed) "completed" else "inProgress" }
+        var messages = item.subagentMessages
+        if (wireItem.string("type") == "subAgentActivity" && threadId != null && turnId != null) {
+            val call = SubagentCall(threadId, turnId, item.id)
+            val text = if (completed) pendingAgentMessages.remove(call) else pendingAgentMessages[call]
+            val recipient = item.subagents.singleOrNull()?.address
+            if (text != null && recipient != null) {
+                messages = listOf(SubagentMessage(SubagentAddress(threadId), recipient, text))
+            }
+        }
+        _events.emit(AppServerEvent.ItemUpsert(threadId, item.copy(status = status, subagentMessages = messages)))
+    }
+
     private suspend fun handleRawAgentMessage(params: JsonObject) {
         val item = params.obj("item") ?: return
         val threadId = params.string("threadId") ?: return
@@ -997,8 +1003,10 @@ class CodexRpcClient(
         val outgoing = parseOutgoingAgentMessage(item)
         if (outgoing != null) {
             val (callId, text) = outgoing
-            pendingAgentMessages[Triple(threadId, turnId, callId)] = text
-            while (pendingAgentMessages.size > 32) pendingAgentMessages.remove(pendingAgentMessages.keys.first())
+            pendingAgentMessages[SubagentCall(threadId, turnId, callId)] = text
+            while (pendingAgentMessages.size > MAX_PENDING_AGENT_MESSAGES) {
+                pendingAgentMessages.remove(pendingAgentMessages.keys.first())
+            }
             return
         }
         val incoming = parseIncomingAgentMessage(item) ?: return
@@ -1644,29 +1652,32 @@ class CodexRpcClient(
         private fun parseCollaborationItem(id: String, item: JsonObject): TimelineItem {
             val states = item.obj("agentsStates")
             val receivers = item.array("receiverThreadIds").mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
-            val sender = item.string("senderThreadId")?.let { SubagentAddress(threadId = it) }
-            val agents = (receivers + states?.keys.orEmpty()).distinct().filter { it.isNotBlank() && it != sender?.threadId }.map { agentId ->
-                Subagent(agentId, status = states?.obj(agentId)?.string("status"))
-            }
+            val senderId = item.string("senderThreadId")
+            val sender = senderId?.let { SubagentAddress(threadId = it) }
+            val agents = (receivers + states?.keys.orEmpty()).distinct()
+                .filter { it.isNotBlank() && it != senderId }
+                .map { agentId -> Subagent(agentId, status = states?.obj(agentId)?.string("status")) }
+            val prompt = item.string("prompt")
             val messages = buildList {
-                val prompt = item.string("prompt")?.takeIf(String::isNotBlank)
-                if (prompt != null && sender != null) add(SubagentMessage(sender, agents.singleOrNull()?.address, prompt))
+                if (!prompt.isNullOrBlank() && sender != null) {
+                    add(SubagentMessage(sender, agents.singleOrNull()?.address, prompt))
+                }
                 for (agent in agents) {
                     val reply = states?.obj(agent.threadId)?.string("message")?.takeIf(String::isNotBlank) ?: continue
                     add(SubagentMessage(agent.address, sender, reply))
                 }
             }
+            val title = when (val tool = item.string("tool")) {
+                "spawnAgent" -> "Sub-agent started"
+                "sendInput" -> "Sub-agent interacted"
+                "wait" -> "Waited for sub-agents"
+                "closeAgent" -> "Sub-agent closed"
+                "resumeAgent" -> "Sub-agent resumed"
+                else -> tool ?: "Sub-agent tool"
+            }
+            val body = if (messages.isEmpty()) prompt ?: item["result"]?.toString().orEmpty() else ""
             return TimelineItem(
-                id, TimelineKind.TOOL,
-                title = when (val tool = item.string("tool")) {
-                    "spawnAgent" -> "Sub-agent started"
-                    "sendInput" -> "Sub-agent interacted"
-                    "wait" -> "Waited for sub-agents"
-                    "closeAgent" -> "Sub-agent closed"
-                    "resumeAgent" -> "Sub-agent resumed"
-                    else -> tool ?: "Sub-agent tool"
-                },
-                body = if (messages.isEmpty()) item.string("prompt") ?: item["result"]?.toString().orEmpty() else "",
+                id, TimelineKind.TOOL, title = title, body = body,
                 status = item.string("status").orEmpty(),
                 subagents = agents,
                 subagentMessages = messages,
@@ -1675,11 +1686,16 @@ class CodexRpcClient(
 
         internal fun parseOutgoingAgentMessage(item: JsonObject): Pair<String, String>? {
             if (item.string("type") != "function_call" || item.string("namespace") != "collaboration") return null
-            if (item.string("name") !in setOf("spawn_agent", "send_message", "followup_task")) return null
+            when (item.string("name")) {
+                "spawn_agent", "send_message", "followup_task" -> Unit
+                else -> return null
+            }
             // Codex marks a direct plaintext call with an explicit, empty array.
-            if (item["encrypted_function_args"] != JsonArray(emptyList())) return null
+            val encryptedArguments = item["encrypted_function_args"] as? JsonArray ?: return null
+            if (encryptedArguments.isNotEmpty()) return null
             val callId = item.string("call_id") ?: return null
-            val arguments = item.string("arguments")?.takeIf { it.length <= 256 * 1024 } ?: return null
+            val arguments = item.string("arguments") ?: return null
+            if (arguments.length > MAX_AGENT_ARGUMENT_CHARS) return null
             val text = runCatching {
                 checkJsonDepth(arguments)
                 Json.parseToJsonElement(arguments).jsonObject.string("message")?.takeIf(String::isNotBlank)
@@ -1692,14 +1708,18 @@ class CodexRpcClient(
             val author = item.string("author") ?: return null
             val recipient = item.string("recipient") ?: return null
             val parts = item.array("content").map { part ->
-                val content = part.asObject()?.takeIf { it.string("type") == "input_text" } ?: return null
+                val content = part.asObject() ?: return null
+                // Encrypted messages can include a plaintext envelope alongside the ciphertext.
+                if (content.string("type") != "input_text") return null
                 content.string("text") ?: return null
             }
             val text = parts.joinToString("\n")
             val type = text.substringBefore('\n').removePrefix("Message Type: ")
-            val payload = if (type in setOf("MESSAGE", "NEW_TASK", "FINAL_ANSWER")) {
-                text.removePrefix("Message Type: $type\nTask name: $recipient\nSender: $author\nPayload:\n")
-            } else text
+            val payload = when (type) {
+                "MESSAGE", "NEW_TASK", "FINAL_ANSWER" ->
+                    text.removePrefix("Message Type: $type\nTask name: $recipient\nSender: $author\nPayload:\n")
+                else -> text
+            }
             if (payload.isBlank()) return null
             return SubagentMessage(SubagentAddress(path = author), SubagentAddress(path = recipient), payload)
         }
@@ -1798,6 +1818,8 @@ private const val THREAD_INITIAL_PAGE_SIZE = 20
 private const val MODEL_PAGE_SIZE = 100
 private const val MCP_STATUS_PAGE_SIZE = 100
 private const val PERMISSION_PROFILE_PAGE_SIZE = 100
+private const val MAX_PENDING_AGENT_MESSAGES = 32
+private const val MAX_AGENT_ARGUMENT_CHARS = 256 * 1024
 internal const val THREAD_HISTORY_PAGE_SIZE = 5
 
 private fun RpcException.isStateDbListingUnavailable(): Boolean =

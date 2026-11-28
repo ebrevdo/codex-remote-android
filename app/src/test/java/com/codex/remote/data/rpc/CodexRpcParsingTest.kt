@@ -4,6 +4,7 @@ import com.codex.remote.domain.TimelineKind
 import com.codex.remote.domain.ThreadGoalStatus
 import com.codex.remote.domain.observedSubagents
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
@@ -29,7 +30,12 @@ class CodexRpcParsingTest {
     @Test
     fun showsBothTheSentPromptAndReturnedMessageInCollaborationHistory() {
         val item = parse(
-            """{"type":"collabAgentToolCall","id":"send","tool":"sendInput","senderThreadId":"main","receiverThreadIds":["child"],"prompt":"Check the logs.","agentsStates":{"child":{"status":"completed","message":"I found the issue."}}}""",
+            """{
+                "type":"collabAgentToolCall", "id":"send", "tool":"sendInput",
+                "senderThreadId":"main", "receiverThreadIds":["child"],
+                "prompt":"Check the logs.",
+                "agentsStates":{"child":{"status":"completed","message":"I found the issue."}}
+            }""",
         )!!
 
         assertEquals(listOf("Check the logs.", "I found the issue."), item.subagentMessages.map { it.text })
@@ -40,19 +46,35 @@ class CodexRpcParsingTest {
     @Test
     fun showsReadableAgentPayloadWithoutExposingEncryptedContent() {
         val readable = json.parseToJsonElement(
-            """{"type":"agent_message","author":"/root/check","recipient":"/root","content":[{"type":"input_text","text":"Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/check\nPayload:\nI found the issue."}]}""",
+            """{
+                "type":"agent_message", "author":"/root/check", "recipient":"/root",
+                "content":[{
+                    "type":"input_text",
+                    "text":"Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/check\nPayload:\nI found the issue."
+                }]
+            }""",
         ).jsonObject
         val unreadable = json.parseToJsonElement(
-            """{"type":"agent_message","author":"/root/check","recipient":"/root","content":[{"type":"input_text","text":"Header"},{"type":"encrypted_content","encrypted_content":"opaque"}]}""",
+            """{
+                "type":"agent_message", "author":"/root/check", "recipient":"/root",
+                "content":[
+                    {"type":"input_text","text":"Header"},
+                    {"type":"encrypted_content","encrypted_content":"opaque"}
+                ]
+            }""",
         ).jsonObject
         val outgoing = json.parseToJsonElement(
-            """{"type":"function_call","name":"send_message","namespace":"collaboration","call_id":"call-1","arguments":"{\"message\":\"opaque\"}","encrypted_function_args":["opaque"]}""",
+            """{
+                "type":"function_call", "name":"send_message", "namespace":"collaboration",
+                "call_id":"call-1", "arguments":"{\"message\":\"opaque\"}",
+                "encrypted_function_args":["opaque"]
+            }""",
         ).jsonObject
 
         assertEquals("I found the issue.", CodexRpcClient.parseIncomingAgentMessage(readable)?.text)
         assertNull(CodexRpcClient.parseIncomingAgentMessage(unreadable))
         assertNull(CodexRpcClient.parseOutgoingAgentMessage(outgoing))
-        assertNull(CodexRpcClient.parseOutgoingAgentMessage(kotlinx.serialization.json.JsonObject(outgoing - "encrypted_function_args")))
+        assertNull(CodexRpcClient.parseOutgoingAgentMessage(JsonObject(outgoing - "encrypted_function_args")))
     }
 
     @Test

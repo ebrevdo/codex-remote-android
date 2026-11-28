@@ -7,7 +7,10 @@ import org.junit.Test
 class SubagentHistoryTest {
     @Test
     fun interactionAddressesUsePickerNamesAndMatchFullPaths() {
-        val listed = listOf(Subagent("worker", name = "Galileo"), Subagent("sibling", name = "Noether", path = "/root/nested/check"))
+        val listed = listOf(
+            Subagent("worker", name = "Galileo"),
+            Subagent("sibling", name = "Noether", path = "/root/nested/check"),
+        )
         val agents = mergeSubagentList(listed, listOf(Subagent("worker", path = "/root/check")))
 
         assertEquals("Main", SubagentAddress(path = "/root").label("main", agents))

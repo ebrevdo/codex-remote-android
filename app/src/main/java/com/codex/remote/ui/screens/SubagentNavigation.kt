@@ -20,8 +20,10 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -30,12 +32,18 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.codex.remote.domain.AppUiState
 import com.codex.remote.domain.ConnectionStatus
+import com.codex.remote.domain.MAIN_AGENT_NAME
 import com.codex.remote.domain.Subagent
+import com.codex.remote.domain.SubagentReader
 import com.codex.remote.domain.SubagentTranscript
 import com.codex.remote.domain.mergeSubagentSnapshot
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 
@@ -76,6 +84,33 @@ internal class SubagentNavigation {
             listError = error.message ?: "Could not load the agent list."
         } finally {
             isListing = false
+        }
+    }
+}
+
+@Composable
+internal fun RefreshSubagentList(
+    mainId: String,
+    navigation: SubagentNavigation,
+    reader: SubagentReader,
+    observedAgents: List<Subagent>,
+    hasAgentMessages: Boolean,
+) {
+    val observedIds = remember(observedAgents) { observedAgents.mapTo(mutableSetOf(), Subagent::threadId) }
+    val pickerOpen = navigation.showPicker
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(mainId, navigation, reader, observedIds, hasAgentMessages, pickerOpen, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            val listed = navigation.listedAgents
+            val shouldRefresh = pickerOpen ||
+                observedIds.any { id -> listed.none { it.threadId == id } } ||
+                (hasAgentMessages && listed.isEmpty())
+            if (!shouldRefresh) return@repeatOnLifecycle
+            while (true) {
+                navigation.refreshList { reader.list(mainId) }
+                if (!pickerOpen) break
+                delay(5_000)
+            }
         }
     }
 }
@@ -143,7 +178,7 @@ internal fun Modifier.swipeAgentConversation(
 @Composable
 internal fun SubagentPageTabs(lastViewed: Subagent, showingSubagent: Boolean, onMain: () -> Unit, onAgent: () -> Unit) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        SubagentTab("Main", !showingSubagent, onMain, Modifier.weight(1f))
+        SubagentTab(MAIN_AGENT_NAME, !showingSubagent, onMain, Modifier.weight(1f))
         SubagentTab(lastViewed.displayName, showingSubagent, onAgent, Modifier.weight(2f))
     }
 }
@@ -186,7 +221,7 @@ internal fun SubagentPicker(
                 Text("Agents", style = MaterialTheme.typography.titleLarge)
                 TextButton(onClick = close) { Text("Close") }
             }
-            SubagentPickerRow("Main", if (mainRunning) "Running" else "Idle", selectedId == null) {
+            SubagentPickerRow(MAIN_AGENT_NAME, if (mainRunning) "Running" else "Idle", selectedId == null) {
                 close()
                 navigation.showMain()
             }

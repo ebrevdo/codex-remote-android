@@ -184,6 +184,8 @@ import com.codex.remote.domain.RemoteDeviceLogin
 import com.codex.remote.domain.RemoteThreadTokenUsage
 import com.codex.remote.domain.RemoteThread
 import com.codex.remote.domain.Subagent
+import com.codex.remote.domain.SubagentAddress
+import com.codex.remote.domain.SubagentMessage
 import com.codex.remote.domain.SubagentReader
 import com.codex.remote.domain.ReviewTargetKind
 import com.codex.remote.domain.TimelineItem
@@ -901,25 +903,9 @@ private fun WorkspaceContent(
     val observedAgents = remember(mainId, state.timeline, subagentReader) {
         if (mainId == null || subagentReader == null) emptyList() else state.timeline.observedSubagents(mainId)
     }
-    val observedAgentIds = remember(observedAgents) { observedAgents.mapTo(mutableSetOf(), Subagent::threadId) }
-    val hasAgentMessages = remember(state.timeline) { state.timeline.any { it.subagentMessages.isNotEmpty() } }
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val pickerOpen = agents.showPicker
     if (agentsAvailable) {
-        LaunchedEffect(mainId, agents, subagentReader, lifecycle, observedAgentIds, hasAgentMessages, pickerOpen) {
-            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                if (pickerOpen) {
-                    while (true) {
-                        agents.refreshList { subagentReader.list(mainId) }
-                        delay(5_000)
-                    }
-                } else if (observedAgentIds.any { id -> agents.listedAgents.none { it.threadId == id } } ||
-                    (hasAgentMessages && agents.listedAgents.isEmpty())
-                ) {
-                    agents.refreshList { subagentReader.list(mainId) }
-                }
-            }
-        }
+        val hasAgentMessages = remember(state.timeline) { state.timeline.any { it.subagentMessages.isNotEmpty() } }
+        RefreshSubagentList(mainId, agents, subagentReader, observedAgents, hasAgentMessages)
     }
     val knownAgents = remember(observedAgents, agents.listedAgents) {
         mergeSubagentList(agents.listedAgents, observedAgents)
@@ -952,7 +938,7 @@ private fun WorkspaceContent(
             else -> fun() { showAgent(lastViewedId) }
         }
     }
-    if (agentsAvailable && pickerOpen) {
+    if (agentsAvailable && agents.showPicker) {
         SubagentPicker(
             navigation = agents,
             agents = knownAgents.values.toList(),
@@ -1775,11 +1761,21 @@ private const val MAX_BOTTOM_SCROLL_STEPS = 1_000
 private const val BOTTOM_LAYOUT_SETTLE_FRAMES = 8
 
 private data class AgentTimelineContext(
-    val mainId: String?,
+    private val mainId: String?,
     val visibleId: String?,
-    val agents: Map<String, Subagent>,
+    private val agents: Map<String, Subagent>,
     val openAgent: ((String) -> Unit)?,
-)
+) {
+    fun resolve(address: SubagentAddress): Subagent? = address.resolve(mainId, agents)
+
+    fun name(address: SubagentAddress): String = address.label(mainId, agents)
+
+    fun messageHeading(message: SubagentMessage): String {
+        val sender = name(message.sender)
+        val recipient = message.recipient ?: return sender
+        return "$sender → ${name(recipient)}"
+    }
+}
 
 @Composable
 private fun TimelineRow(
@@ -2040,31 +2036,26 @@ private fun String.displayFileChangeKind(): String = when (lowercase()) {
 @Composable
 private fun SubagentInteraction(item: TimelineItem, modifier: Modifier, context: AgentTimelineContext) {
     val messages = item.subagentMessages
-    val addresses = item.subagents.map { it.address }
-    val exchanges = messages.map { message ->
-        val sender = message.sender.label(context.mainId, context.agents)
-        val recipient = message.recipient?.label(context.mainId, context.agents)
-        val heading = if (recipient != null) "$sender → $recipient" else sender
-        heading to message.text
+    val recipients = item.subagents.map { it.address }
+    val participants = if (recipients.isNotEmpty()) {
+        recipients.joinToString(transform = context::name)
+    } else {
+        messages.firstOrNull()?.let(context::messageHeading).orEmpty()
     }
-    val participants = if (addresses.isEmpty()) exchanges.firstOrNull()?.first.orEmpty()
-    else addresses.joinToString { it.label(context.mainId, context.agents) }
     val title = if (participants.isEmpty()) item.title else "${item.title} · $participants"
     val body = when {
-        exchanges.isNotEmpty() -> exchanges.joinToString("\n\n") { (heading, text) -> "$heading\n$text" }
+        messages.isNotEmpty() -> messages.joinToString("\n\n") { "${context.messageHeading(it)}\n${it.text}" }
         item.body.isNotBlank() -> item.body
         item.title == "Sub-agent interacted" -> "Message text is unavailable from Codex."
         else -> ""
     }
     val openAgent = context.openAgent
-    val links = if (openAgent == null) emptyList() else {
-        (addresses + messages.flatMap { listOfNotNull(it.sender, it.recipient) })
-            .mapNotNull { it.resolve(context.mainId, context.agents) }
-            .distinctBy(Subagent::threadId)
-            .filter { it.threadId != context.visibleId }
-    }
     ExpandableTool(modifier, Icons.Outlined.SmartToy, title, body, item.status, expansionKey = item.id) {
         if (openAgent != null) {
+            val addresses = recipients + messages.flatMap { listOfNotNull(it.sender, it.recipient) }
+            val links = addresses.mapNotNull(context::resolve)
+                .distinctBy(Subagent::threadId)
+                .filter { it.threadId != context.visibleId }
             for (agent in links) {
                 TextButton(onClick = { openAgent(agent.threadId) }) { Text("View ${agent.displayName} conversation") }
             }

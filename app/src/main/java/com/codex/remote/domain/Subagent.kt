@@ -1,5 +1,7 @@
 package com.codex.remote.domain
 
+internal const val MAIN_AGENT_NAME = "Main"
+
 data class Subagent(
     val threadId: String,
     val name: String? = null,
@@ -20,18 +22,25 @@ data class Subagent(
 }
 
 data class SubagentAddress(val threadId: String? = null, val path: String? = null) {
-    internal fun resolve(mainId: String?, agents: Map<String, Subagent>): Subagent? = when {
-        mainId != null && (threadId == mainId || (threadId == null && path == "/root")) -> Subagent(mainId, "Main")
-        threadId != null -> agents[threadId] ?: Subagent(threadId, path = path)
-        path != null -> agents.values.singleOrNull { it.path == path }
-        else -> null
+    internal fun resolve(mainId: String?, agents: Map<String, Subagent>): Subagent? {
+        val id = threadId ?: mainId?.takeIf { path == "/root" }
+        return when {
+            id != null && id == mainId -> Subagent(id, MAIN_AGENT_NAME)
+            id != null -> agents[id] ?: Subagent(id, path = path)
+            path != null -> agents.values.singleOrNull { it.path == path }
+            else -> null
+        }
     }
 
     internal fun label(mainId: String?, agents: Map<String, Subagent>): String =
         resolve(mainId, agents)?.displayName ?: path?.agentPathName() ?: "Agent"
 }
 
-data class SubagentMessage(val sender: SubagentAddress, val recipient: SubagentAddress?, val text: String)
+data class SubagentMessage(
+    val sender: SubagentAddress,
+    val recipient: SubagentAddress?,
+    val text: String,
+)
 
 private fun String.agentPathName(): String? = substringAfterLast('/').takeIf(String::isNotBlank)
 
