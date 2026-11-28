@@ -33,19 +33,32 @@ internal fun List<TimelineItem>.observedSubagents(mainId: String): List<Subagent
     for (item in this) {
         for (agent in item.subagents) {
             if (agent.threadId == mainId) continue
-            agents[agent.threadId] = agents[agent.threadId]?.withDetails(agent) ?: agent
+            val previous = agents[agent.threadId]
+            val updated = previous?.withDetails(agent) ?: agent
+            // A message can wake a finished agent, but passive messages can also leave it idle.
+            agents[agent.threadId] = if (agent.status == "interacted") {
+                updated.copy(status = previous?.status?.takeUnless { it in finishedAgentStatuses })
+            } else updated
         }
     }
     return agents.values.toList()
 }
 
-/** Listed names take precedence. Conversation events can supply newer status. */
+private val finishedAgentStatuses = setOf("completed", "interrupted", "errored", "shutdown", "notFound")
+
+/** A historical completion describes a past turn. The server's active state describes the current one. */
 internal fun mergeSubagentList(listed: List<Subagent>, observed: List<Subagent>): Map<String, Subagent> {
     val agents = listed.associateByTo(linkedMapOf(), Subagent::threadId)
     for (update in observed) {
-        val previous = agents[update.threadId]
-        agents[update.threadId] = if (previous == null) update else previous.withDetails(
-            update.copy(name = previous.name ?: update.name),
+        val live = agents[update.threadId]
+        agents[update.threadId] = if (live == null) update else live.copy(
+            name = live.name ?: update.name,
+            cwd = update.cwd ?: live.cwd,
+            status = when (live.status) {
+                "active", "running", "inProgress", "systemError" -> live.status
+                "idle" -> update.status?.takeIf { it in finishedAgentStatuses || it == "pendingInit" } ?: live.status
+                else -> update.status ?: live.status
+            },
         )
     }
     return agents

@@ -1560,6 +1560,7 @@ class CodexRpcClient(
                     val agentId = item.string("agentThreadId").orEmpty()
                     val status = when (activity) {
                         "started" -> "running"
+                        "interacted" -> "interacted"
                         "interrupted" -> "interrupted"
                         "completed" -> "completed"
                         else -> null
